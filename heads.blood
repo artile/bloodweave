@@ -1,12 +1,5 @@
 namespace bloodweave
 
-pub struct Phrases {
-    pub extra: Vec<f32>
-    pub sign: Vec<f32>
-    pub presence: Vec<f32>
-    pub top: Vec<f32>
-}
-
 pub struct Scores {
     pub logits: Vec<f32>
     pub probs: Vec<f32>
@@ -30,22 +23,16 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
         let dn: f32 = 0.0
         for k in 0..256 { dn += dir[k] * dir[k] }
         dn = std.num.max(dn.sqrt(), 0.000000000001)
-        let mean: Vec<f32> = Vec.filled(256, 0.0)
-        if n > 0 {
-            for i in 0..n {
-                for k in 0..256 { mean[k] += proj[i * 256 + k] / n.to_f32() }
-            }
-        }
         let pot: Vec<f32> = Vec.filled(n, 0.0)
         for i in 0..n {
             let ns: f32 = 0.0
             let dot: f32 = 0.0
             for k in 0..256 {
-                let v = proj[i * 256 + k] - mean[k]
+                let v = proj[i * 256 + k]
                 ns += v * v
-                dot += dir[k] * v
+                dot += (dir[k] / dn) * v
             }
-            pot[i] = dot / (dn * std.num.max(ns.sqrt(), 0.000000000001))
+            pot[i] = dot / std.num.max(ns.sqrt(), 0.000000000001)
         }
         let scale = weight(w, "order_direct_scale")[0]
         for i in 0..n {
@@ -54,7 +41,7 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
                 let ji = j * n + i
                 logits[ij] = 0.5 * (raw[ij] - raw[ji]) + scale * (pot[i] - pot[j])
                 probs[ij] = sigmoid(logits[ij])
-                comparable.push(sigmoid(0.5 * (comp[ij] + comp[ji])))
+                comparable.push(if i == j { 0.0 } else { sigmoid(0.5 * (comp[ij] + comp[ji])) })
             }
         }
         return Scores { logits: logits, probs: probs, comparable: comparable, unmatched: [] }
@@ -68,8 +55,8 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
     for i in 0..n {
         for j in 0..n {
             let v: f32 = 0.0
-            for k in 0..4096 { v += items[i * 4096 + k] * items[j * 4096 + k] }
-            cos[i * n + j] = v / (hn[i] * hn[j])
+            for k in 0..4096 { v += (items[i * 4096 + k] / hn[i]) * (items[j * 4096 + k] / hn[j]) }
+            cos[i * n + j] = v
         }
     }
     if verb == "same" {
@@ -102,17 +89,14 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
         let gate = linear(w, "stance_film.1", sh, 4096)
         let sx = norm(w, "stance_norm", items, 4096)
         let sv = linear(w, "stance_proj", sx, 4096)
-        let mean: Vec<f32> = Vec.filled(512, 0.0)
-        if n > 0 {
-            for i in 0..n {
-                for k in 0..512 { mean[k] += sv[i * 512 + k] / n.to_f32() }
-            }
-        }
         let sm: Vec<f32> = Vec.filled(n * 512, 0.0)
         for i in 0..n {
+            let raw_ss: f32 = 0.0
+            for k in 0..512 { raw_ss += sv[i * 512 + k] * sv[i * 512 + k] }
+            let raw_den = std.num.max(raw_ss.sqrt(), 0.000000000001)
             let ss: f32 = 0.0
             for k in 0..512 {
-                let x = (sv[i * 512 + k] - mean[k]) * (1.0 + gate[k].tanh())
+                let x = (sv[i * 512 + k] / raw_den) * (1.0 + gate[k].tanh())
                 sm[i * 512 + k] = x
                 ss += x * x
             }
@@ -133,16 +117,28 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
         let sc = weight(w, "stance_scale")[0]
         let bias = weight(w, "stance_bias")[0]
         probs.clear()
+        let pl_all: Vec<f32> = Vec.filled(count, 0.0)
+        let sl_all: Vec<f32> = Vec.filled(count, 0.0)
         for i in 0..n {
             for j in 0..n {
                 let ij = i * n + j
                 let c: f32 = 0.0
                 for k in 0..512 { c += sm[i * 512 + k] * sm[j * 512 + k] }
-                let pl = pres[ij] + film[0] * cos[ij] + film[1] + (if phr.presence.len() == count { phr.presence[ij] } else { 0.0 }) + dp[ij]
-                let sl = sign[ij] + sc * c + bias + (if phr.sign.len() == count { phr.sign[ij] } else { 0.0 }) + ds[ij]
+                pl_all[ij] = pres[ij] + film[0] * cos[ij] + film[1] + (if phr.presence.len() == count { phr.presence[ij] } else { 0.0 }) + dp[ij]
+                sl_all[ij] = sign[ij] + sc * c + bias + (if phr.sign.len() == count { phr.sign[ij] } else { 0.0 }) + ds[ij]
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let ij = i * n + j
+                let ji = j * n + i
+                let pl = if i == j { pl_all[ij] } else { 0.5 * (pl_all[ij] + pl_all[ji]) }
+                let sl = if i == j { sl_all[ij] } else { 0.5 * (sl_all[ij] + sl_all[ji]) }
                 logits[ij] = sl
-                let pp = if n == 2 { sigmoid(pl / 0.7232 - 0.1514) } else { sigmoid(pl / 0.412 + 1.3167) }
-                let ps = if n == 2 { sigmoid(sl / 0.7214 + 0.2) } else { sigmoid(sl / 0.5912 + 0.2) }
+                let cp = if n == 2 { pl / 0.7232 - 0.1514 } else { pl / 0.412 + 1.3167 }
+                let cs = if n == 2 { sl / 0.7214 + 0.2 } else { sl / 0.5912 + 0.2 }
+                let pp = sigmoid(cp.clamp(-30.0, 30.0))
+                let ps = sigmoid(cs.clamp(-30.0, 30.0))
                 probs.push(pp * ps)
                 probs.push(pp * (1.0 - ps))
                 probs.push(1.0 - pp)
@@ -152,8 +148,10 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
     if verb == "link" {
         let nr = n - left
         let raw = linear(w, "head_link", z, 128)
-        let ul = linear(w, "head_unmatched_left", items, 4096)
-        let ur = linear(w, "head_unmatched_right", items, 4096)
+        let il = norm(w, "head_unmatched_left.0", items, 4096)
+        let ir = norm(w, "head_unmatched_right.0", items, 4096)
+        let ul = linear(w, "head_unmatched_left.1", il, 4096)
+        let ur = linear(w, "head_unmatched_right.1", ir, 4096)
         let scale = weight(w, "link_cos_scale")[0]
         let bias = weight(w, "link_cos_bias")[0]
         for i in 0..count { logits[i] = raw[i] + scale * cos[i] + bias }
@@ -162,7 +160,8 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
         if left > 0 && nr > 0 {
             let la: Vec<f32> = Vec.filled(left, 0.0)
             let lb: Vec<f32> = Vec.filled(nr, 0.0)
-            for iter in 0..200 {
+            // Upstream initializes the dual variables with four alternating updates.
+            for iter in 0..4 {
                 for i in 0..left {
                     let mx: f32 = -1000000000.0
                     for j in 0..nr {
@@ -194,6 +193,56 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
                     }
                 }
             }
+            // Newton refinement solves the coupled row/column constraints.
+            for iter in 0..30 {
+                let hess: Vec<f32> = Vec.filled(n * n, 0.0)
+                let grad: Vec<f32> = Vec.filled(n, -1.0)
+                for i in 0..left {
+                    let u = (2.0 * la[i]).exp()
+                    grad[i] += u
+                    hess[i * n + i] = 2.0 * u + 0.000001
+                }
+                for j in 0..nr {
+                    let v = (2.0 * lb[j]).exp()
+                    grad[left + j] += v
+                    hess[(left + j) * n + left + j] = 2.0 * v + 0.000001
+                }
+                for i in 0..left {
+                    for j in 0..nr {
+                        let p = (logits[i * n + left + j] - ul[i] - ur[left + j] + la[i] + lb[j]).exp()
+                        grad[i] += p
+                        grad[left + j] += p
+                        hess[i * n + i] += p
+                        hess[(left + j) * n + left + j] += p
+                        hess[i * n + left + j] = p
+                        hess[(left + j) * n + i] = p
+                    }
+                }
+                let max_res: f32 = 0.0
+                for i in 0..n { max_res = std.num.max(max_res, grad[i].abs()) }
+                if iter >= 2 && iter % 2 == 0 && max_res < 0.000001 { break }
+                for i in 0..n { grad[i] = -grad[i] }
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        let f = hess[j * n + i] / hess[i * n + i]
+                        for k in (i + 1)..n { hess[j * n + k] -= f * hess[i * n + k] }
+                        grad[j] -= f * grad[i]
+                    }
+                }
+                let step: Vec<f32> = Vec.filled(n, 0.0)
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    let v = grad[i]
+                    for j in (i + 1)..n { v -= hess[i * n + j] * step[j] }
+                    step[i] = v / hess[i * n + i]
+                }
+                let max_step: f32 = 2.0
+                for i in 0..n { max_step = std.num.max(max_step, step[i].abs()) }
+                let factor = 2.0 / max_step
+                for i in 0..left { la[i] += factor * step[i] }
+                for j in 0..nr { lb[j] += factor * step[left + j] }
+            }
             for i in 0..left {
                 unmatched[i] = (2.0 * la[i]).exp()
                 for j in 0..nr {
@@ -218,4 +267,88 @@ test "same head keeps symmetric pair scores" {
     assert(s.logits.len() == 4)
     assert(s.logits[1] == s.logits[2])
     assert(s.probs[1] == s.probs[2])
+}
+
+test "order uses uncentered projections and zero diagonal" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    let normw: Vec<f32> = Vec.filled(4096, 1.0)
+    let normb: Vec<f32> = Vec.filled(4096, 0.0)
+    w.insert("order_norm.weight", normw)
+    w.insert("order_norm.bias", normb)
+    let mat: Vec<f32> = Vec.filled(256 * 4096, 0.0)
+    mat[0] = 1.0
+    w.insert("order_hdr_proj.weight", mat.clone())
+    w.insert("order_item_proj.weight", mat)
+    w.insert("head_order.weight", Vec.filled(128, 0.0))
+    w.insert("head_comparable.weight", Vec.filled(128, 0.0))
+    w.insert("head_comparable.bias", [1.0])
+    w.insert("order_direct_scale", [2.0])
+    let items: Vec<f32> = Vec.filled(8192, 0.0)
+    items[0] = 1.0
+    items[4096] = 2.0
+    let header: Vec<f32> = Vec.filled(4096, 0.0)
+    header[0] = 1.0
+    let p = Phrases { extra: [], sign: [], presence: [], top: [] }
+    let s = heads(w, items, header, Vec.filled(512, 0.0), p, [], "order", 0)
+    assert(s.logits[1].abs() < 0.00001)
+    assert(s.comparable[0] == 0.0)
+    assert(s.comparable[3] == 0.0)
+    assert((s.comparable[1] - sigmoid(1.0)).abs() < 0.00001)
+}
+
+test "stance uses uncentered vectors and symmetric calibrated logits" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("stance_norm.weight", Vec.filled(4096, 1.0))
+    w.insert("stance_norm.bias", Vec.filled(4096, 0.0))
+    w.insert("stance_film.0.weight", Vec.filled(4096, 1.0))
+    w.insert("stance_film.0.bias", Vec.filled(4096, 0.0))
+    w.insert("edge_pres_cos_film.0.weight", Vec.filled(4096, 1.0))
+    w.insert("edge_pres_cos_film.0.bias", Vec.filled(4096, 0.0))
+    w.insert("edge_pres_cos_film.1.weight", Vec.filled(8192, 0.0))
+    w.insert("stance_film.1.weight", Vec.filled(512 * 4096, 0.0))
+    let proj: Vec<f32> = Vec.filled(512 * 4096, 0.0)
+    proj[0] = 1.0
+    w.insert("stance_proj.weight", proj)
+    w.insert("head_edge_presence.weight", Vec.filled(128, 0.0))
+    w.insert("head_edge_sign.weight", Vec.filled(128, 0.0))
+    let pres_res: Vec<f32> = Vec.filled(256, 0.0)
+    let sign_res: Vec<f32> = Vec.filled(256, 0.0)
+    pres_res[0] = 0.25
+    sign_res[0] = 0.5
+    w.insert("intrinsic_branch.pres_res_head.weight", pres_res)
+    w.insert("intrinsic_branch.sign_res_head.weight", sign_res)
+    w.insert("stance_scale", [2.0])
+    w.insert("stance_bias", [0.0])
+    let items: Vec<f32> = Vec.filled(8192, 0.0)
+    items[0] = 1.0
+    items[4096] = 2.0
+    let p = Phrases { extra: [], sign: [0.0, 1.0, 3.0, 0.0], presence: [0.0, 2.0, 4.0, 0.0], top: [] }
+    let local: Vec<f32> = Vec.filled(512, 0.0)
+    local[128] = 2.0
+    local[256] = 4.0
+    let s = heads(w, items, Vec.filled(4096, 0.0), Vec.filled(512, 0.0), p, local, "stance", 0)
+    assert((s.logits[1] - 5.5).abs() < 0.00001)
+    assert((s.logits[2] - 5.5).abs() < 0.00001)
+    let want = sigmoid(3.75 / 0.7232 - 0.1514) * sigmoid(5.5 / 0.7214 + 0.2)
+    assert((s.probs[3] - want).abs() < 0.00001)
+}
+
+test "one to one matching converges for strong positive scores" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("head_link.weight", Vec.filled(128, 0.0))
+    w.insert("head_link.bias", [20.0])
+    w.insert("link_cos_scale", [0.0])
+    w.insert("link_cos_bias", [0.0])
+    w.insert("head_unmatched_left.0.weight", Vec.filled(4096, 1.0))
+    w.insert("head_unmatched_left.0.bias", Vec.filled(4096, 0.0))
+    w.insert("head_unmatched_left.1.weight", Vec.filled(4096, 0.0))
+    w.insert("head_unmatched_right.0.weight", Vec.filled(4096, 1.0))
+    w.insert("head_unmatched_right.0.bias", Vec.filled(4096, 0.0))
+    w.insert("head_unmatched_right.1.weight", Vec.filled(4096, 0.0))
+    let p = Phrases { extra: [], sign: [], presence: [], top: [] }
+    let s = heads(w, Vec.filled(8192, 0.0), Vec.filled(4096, 0.0), Vec.filled(512, 0.0), p, [], "link", 1)
+    assert(s.probs.len() == 1)
+    assert((s.probs[0] - sigmoid(20.0)).abs() < 0.00001)
+    assert((s.probs[0] + s.unmatched[0] - 1.0).abs() < 0.00001)
+    assert((s.probs[0] + s.unmatched[1] - 1.0).abs() < 0.00001)
 }
