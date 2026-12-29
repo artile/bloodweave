@@ -80,5 +80,43 @@
       "The diver spotted a tightly closed oyster on the seabed.",
       "The diver picked the pearl out of the open shell."
     ]
+  },
+  {
+    "id": "who", "verb": "same", "left": 0, "mode": "fast",
+    "criterion": "Both sentences describe the same species of animal, regardless of its activity",
+    "items": [
+      "The black cat is curled up asleep.",
+      "A small dog is chasing a ball.",
+      "The little rabbit is eating a carrot.",
+      "A tabby cat is batting a ball around.",
+      "A large dog is eating kibble.",
+      "The white rabbit is fast asleep."
+    ]
+  },
+  {
+    "id": "what", "verb": "same", "left": 0, "mode": "fast",
+    "criterion": "Both animals are doing the same activity, regardless of their species",
+    "items": [
+      "The black cat is curled up asleep.",
+      "A small dog is chasing a ball.",
+      "The little rabbit is eating a carrot.",
+      "A tabby cat is batting a ball around.",
+      "A large dog is eating kibble.",
+      "The white rabbit is fast asleep."
+    ]
+  },
+  {
+    "id": "ghost", "verb": "link", "left": 4, "mode": "fast",
+    "criterion": "The two descriptions identify the exact same apartment. Leave unmatched if no listing fits all details.",
+    "items": [
+      "A basement studio with no windows, $850.",
+      "A sunny one-bedroom overlooking the park, $1200.",
+      "A top-floor two-bedroom with a roof deck, $1800.",
+      "A two-bedroom on the ground floor with a garden, $1800.",
+      "Two bedrooms, private yard, street level. Rent: eighteen hundred.",
+      "Park view, lots of natural light, one bedroom. Twelve hundred a month.",
+      "Eight hundred and fifty for a windowless studio below street level.",
+      "One-bedroom on the top floor with a balcony for $850."
+    ]
   }
 ]
