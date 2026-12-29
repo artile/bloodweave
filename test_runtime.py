@@ -1,0 +1,102 @@
+import unittest
+from unittest import mock
+from types import SimpleNamespace
+import json
+import tempfile
+from pathlib import Path
+
+import torch
+from torch import nn
+
+import runtime
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_tiny_merged_checkpoint_order(self):
+        from transformers import Qwen3Config, Qwen3Model
+        from safetensors.torch import save_file
+        from weave.model import WeaveConfig, WeaveModel
+        from weave import Weave
+
+        class Tokenizer:
+            pad_token_id = 0
+            eos_token_id = 1
+            vocab_size = 128
+
+            def encode(self, text, add_special_tokens=False):
+                return [10 + len(word) % 100 for word in str(text).split()] or [10]
+
+        qcfg = Qwen3Config(vocab_size=128, hidden_size=32, intermediate_size=64,
+                           num_hidden_layers=2, num_attention_heads=4,
+                           num_key_value_heads=2, head_dim=8)
+        config = {"hidden_size": 32, "pair_dim": 16, "num_pairformer_layers": 1,
+                  "pairformer_heads": 4, "dropout": 0.0, "cross_start_layer": 0,
+                  "merged_lora": True, "lora_r": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            backbone = Qwen3Model(qcfg).to(torch.bfloat16)
+            backbone.save_pretrained(path / "backbone")
+            config_path = path / "backbone" / "config.json"
+            raw = json.loads(config_path.read_text())
+            raw.pop("rope_theta", None)
+            raw["rope_parameters"] = {"rope_type": "default", "rope_theta": 1000000}
+            config_path.write_text(json.dumps(raw))
+            (path / "meta.json").write_text(json.dumps(config))
+            wm = WeaveModel(backbone, WeaveConfig(**{
+                k: v for k, v in config.items() if k in WeaveConfig.__dataclass_fields__
+            }))
+            head = {n: p.detach().contiguous() for n, p in wm.named_parameters()
+                    if not n.startswith("backbone.") or "weave_" in n}
+            save_file(head, path / "weave_head.safetensors")
+            with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+                engine = runtime.load_model(str(path), "cpu")
+            self.assertIsInstance(engine, Weave)
+            self.assertEqual(engine.model.backbone.config.rope_theta, 1000000)
+            self.assertEqual(engine.model.backbone.embed_tokens.weight.dtype, torch.bfloat16)
+            result = engine.order(["red", "blue"], "sort colors")
+            self.assertEqual(len(result.ranking), 2)
+            runtime._pascal_attention(engine.model)
+            patched = engine.order(["red", "blue"], "sort colors")
+            self.assertEqual(len(patched.ranking), 2)
+
+    def test_checkpoint_rope_parameters_override_old_transformers_default(self):
+        config = SimpleNamespace(rope_theta=10000.0)
+        runtime._rope_config(config, {"rope_parameters": {"rope_type": "default", "rope_theta": 1000000}})
+        self.assertEqual(config.rope_theta, 1000000.0)
+
+    def test_conflicting_rope_values_fail(self):
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            runtime._rope_config(SimpleNamespace(), {
+                "rope_theta": 10000, "rope_parameters": {"rope_theta": 1000000}
+            })
+
+    def test_unknown_device_is_rejected(self):
+        with self.assertRaises(ValueError):
+            runtime.load_model("unused", "auto")
+
+    def test_unavailable_device_is_not_fallback(self):
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "CUDA"):
+                runtime.load_model("unused", "cuda")
+
+    def test_stream_restores_parameters_even_on_failure(self):
+        layer = nn.Linear(3, 2).to(dtype=torch.bfloat16)
+        original = layer.weight
+        runtime._stream_module(layer, torch.device("cpu"))
+        with self.assertRaises(RuntimeError):
+            layer(torch.ones(1, 4))
+        self.assertIs(layer.weight, original)
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+
+    def test_stream_matches_float_linear_and_restores(self):
+        layer = nn.Linear(3, 2).to(dtype=torch.bfloat16)
+        original = layer.weight
+        expected = nn.functional.linear(torch.ones(1, 3), layer.weight.float(), layer.bias.float())
+        runtime._stream_module(layer, torch.device("cpu"))
+        actual = layer(torch.ones(1, 3))
+        torch.testing.assert_close(actual, expected)
+        self.assertIs(layer.weight, original)
+
+
+if __name__ == "__main__":
+    unittest.main()
