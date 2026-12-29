@@ -5,9 +5,7 @@ This is inference-only and calls on the same instance must not overlap.
 """
 from __future__ import annotations
 
-import inspect
 import json
-import types
 from pathlib import Path
 
 import torch
@@ -44,25 +42,14 @@ def _stream_module(module: nn.Module, device: torch.device) -> None:
     module.register_forward_hook(after, always_call=True)
 
 
-def _pascal_attention(model):
-    """Give this model upstream's dense attention with math SDPA, not CUDA-only kernels."""
-    import weave.model as wm
+def _stream_embedding(module: nn.Embedding, device: torch.device) -> None:
+    """Gather mapped CPU rows before transferring the small activation."""
+    forward = module.forward
 
-    # Upstream explicitly forces memory-efficient SDPA, which is unavailable on
-    # Pascal. Clone only these functions with that choice changed, without
-    # mutating the imported module or changing PyTorch's process-wide settings.
-    namespace = dict(vars(wm))
-    for name in ("_run_own_sdpa_chunked", "_sdpa_efficient_with_bool_mask",
-                 "_make_weave_qwen3_attn_forward"):
-        source = inspect.getsource(getattr(wm, name))
-        if "SDPBackend.EFFICIENT_ATTENTION" not in source:
-            raise RuntimeError(f"Unsupported upstream Weave attention implementation: {name}")
-        source = source.replace("SDPBackend.EFFICIENT_ATTENTION", "SDPBackend.MATH")
-        exec(compile(source, inspect.getsourcefile(wm) or "<weave>", "exec"), namespace)
-    factory = namespace["_make_weave_qwen3_attn_forward"]
-    for layer in model._unwrap_qwen3_core().layers:
-        attn = layer.self_attn
-        attn.forward = types.MethodType(factory(attn.forward, attn._weave_enable_cross), attn)
+    def gather(input):
+        return forward(input.to("cpu")).to(device=device, dtype=torch.float32)
+
+    module.forward = gather
 
 
 def _rope_config(config, raw):
@@ -164,7 +151,9 @@ def load_model(path: str, device: str):
         for name, parameter in model.named_parameters(recurse=False):
             parameter.data = parameter.data.to(dev)
         for module in model.backbone.modules():
-            if isinstance(module, (nn.Linear, nn.Embedding)):
+            if isinstance(module, nn.Embedding):
+                _stream_embedding(module, dev)
+            elif isinstance(module, nn.Linear):
                 _stream_module(module, dev)
             else:
                 for name, parameter in module.named_parameters(recurse=False):
@@ -172,8 +161,6 @@ def load_model(path: str, device: str):
                 for name, buffer in module.named_buffers(recurse=False):
                     if buffer is not None:
                         module._buffers[name] = buffer.to(dev)
-        if dev.type == "cuda":
-            _pascal_attention(model)
         model.set_attention_backend("reference")
         engine.device = dev
     return engine

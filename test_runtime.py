@@ -53,11 +53,15 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsInstance(engine, Weave)
             self.assertEqual(engine.model.backbone.config.rope_theta, 1000000)
             self.assertEqual(engine.model.backbone.embed_tokens.weight.dtype, torch.bfloat16)
+            self.assertIsInstance(engine.model._unwrap_qwen3_core().layers[0].self_attn.q_proj, nn.Linear)
             result = engine.order(["red", "blue"], "sort colors")
             self.assertEqual(len(result.ranking), 2)
-            runtime._pascal_attention(engine.model)
-            patched = engine.order(["red", "blue"], "sort colors")
-            self.assertEqual(len(patched.ranking), 2)
+            if torch.cuda.is_available():
+                with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+                    cuda_engine = runtime.load_model(str(path), "cuda")
+                cuda_result = cuda_engine.order(["red", "blue"], "sort colors")
+                self.assertEqual(len(cuda_result.ranking), 2)
+                self.assertEqual(cuda_engine.model.backbone.embed_tokens.weight.device.type, "cpu")
 
     def test_checkpoint_rope_parameters_override_old_transformers_default(self):
         config = SimpleNamespace(rope_theta=10000.0)
@@ -94,6 +98,17 @@ class RuntimeTests(unittest.TestCase):
         expected = nn.functional.linear(torch.ones(1, 3), layer.weight.float(), layer.bias.float())
         runtime._stream_module(layer, torch.device("cpu"))
         actual = layer(torch.ones(1, 3))
+        torch.testing.assert_close(actual, expected)
+        self.assertIs(layer.weight, original)
+
+    def test_embedding_gathers_on_cpu_without_transferring_weight(self):
+        layer = nn.Embedding(10, 3).to(dtype=torch.bfloat16)
+        original = layer.weight
+        ids = torch.tensor([[2, 4, 2]])
+        expected = layer(ids).float()
+        runtime._stream_embedding(layer, torch.device("cpu"))
+        with mock.patch.object(nn.Parameter, "to", side_effect=AssertionError("weight transferred")):
+            actual = layer(ids)
         torch.testing.assert_close(actual, expected)
         self.assertIs(layer.weight, original)
 
