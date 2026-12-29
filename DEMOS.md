@@ -1,6 +1,6 @@
 # What makes a Bloodweave demo worth showing?
 
-Open [the playground](demos/index.html) and switch from **Panic** to **Harm**. Follow the person who wrote “No rush.” Every screen replays a saved inference on fictional text. Run `build/bloodweave --demos cuda > demos/runs.js` to regenerate the recordings with the local checkpoint and cuBLAS.
+Open [the playground](demos/index.html) and pick **Charges** in the **Panic vs. harm** chart. Follow the person who wrote “No rush.” Every screen replays a saved inference on fictional text. See the [README](README.md#verify) to regenerate the recordings with the local checkpoint.
 
 ## Hyperslice Jr
 

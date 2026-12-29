@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodweave · Eight experiments</title>
+<link rel="preload" href="./InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="./studio.css">
+<script defer src="./runs.js"></script>
+<script defer src="./studio.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <a href="#alarm" aria-label="Homepage">Bloodweave</a>
+    <div class="mono">Weave-8B &nbsp; / &nbsp; Recorded runs</div>
+  </header>
+  <div class="layout">
+    <nav aria-label="Experiments">
+      <button type="button" id="menu" aria-expanded="false" aria-controls="chapters">☰ &nbsp; Experiments</button>
+      <div id="chapters"></div>
+    </nav>
+    <article>
+      <div class="mono" id="index"></div>
+      <h1 id="title"></h1>
+      <p id="intro"></p>
+      <section id="stage" aria-label="Interactive experiment"></section>
+      <div class="bottom">
+        <button type="button" id="reset">Start over</button>
+        <a id="next"></a>
+      </div>
+      <details id="source">
+        <summary>Inspect the model runs</summary>
+        <div id="records"></div>
+      </details>
+    </article>
+  </div>
+  <footer>Fictional examples · Scores are model estimates. All inference ran locally in Blood. This viewer replays saved results offline.</footer>
+</main>
+</body>
+</html>
