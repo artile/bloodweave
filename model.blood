@@ -1,0 +1,151 @@
+namespace bloodweave
+
+pub struct Room {
+    pub ids: Vec<u64>
+    pub segments: Vec<u64>
+    pub positions: Vec<u64>
+    pub ends: Vec<u64>
+    pub sides: Vec<u64>
+    pub mode: u64
+}
+
+pub fn pack(parts: Vec<Vec<u64>>, verb: str, left: u64) -> Room fails { Invalid } {
+    if parts.len() < 3 || parts.len() > 201 || parts[0].is_empty() || parts[0].len() > 512 { fail Invalid {} }
+    let mode: u64 = match verb {
+        "same" => 0,
+        "link" => 1,
+        "order" => 2,
+        "edge" => 3,
+        "stance" => 4,
+        _ => { fail Invalid {} },
+    }
+    if mode == 1 && (left == 0 || left >= parts.len() - 1) { fail Invalid {} }
+    let header = parts[0].len()
+    let room = Room { ids: [], segments: [], positions: [], ends: [], sides: [], mode }
+    for i in 0..parts.len() {
+        let start: u64 = if i == 0 { 0 } else { header }
+        for j in 0..parts[i].len() {
+            room.ids.push(parts[i][j])
+            room.segments.push(i)
+            room.positions.push(start + j)
+        }
+        if i > 0 {
+            room.ids.push(151643)
+            room.segments.push(i)
+            room.positions.push(start + parts[i].len())
+            room.sides.push(if mode == 1 && i > left { 1 } else { 0 })
+        }
+        room.ends.push(room.ids.len() - 1)
+    }
+    if room.ids.len() > 2048 { fail Invalid {} }
+    room
+}
+
+priv fn decode_row(data: [u8], offset: u64, dim: u64, mut out: Vec<f32>) {
+    for j in 0..dim {
+        let bits = std.bytes.load_u16_le(data, offset + j * 2).to_u32() << 16
+        out.push(std.f32.from_bits(bits))
+    }
+}
+
+priv fn embed(data: [u8], idx: Map<str, Span>, room: Room) -> Vec<f32> fails { Invalid } {
+    let .Some(s) = idx.get_cloned("embed_tokens.weight") else { fail Invalid {} }
+    let h: Vec<f32> = Vec.with_capacity(room.ids.len() * 4096)
+    for id in room.ids {
+        if id >= (s.end - s.start) / 8192 { fail Invalid {} }
+        decode_row(data, s.start + id * 8192, 4096, mut h)
+    }
+    h
+}
+
+priv fn normalized(data: [u8], idx: Map<str, Span>, name: str, x: Vec<f32>, d: u64) -> Vec<f32> fails { Invalid } {
+    let .Some(s) = idx.get_cloned("${name}.weight") else { fail Invalid {} }
+    if s.end - s.start != 2 * d { fail Invalid {} }
+    let scale: Vec<f32> = Vec.with_capacity(d)
+    decode_row(data, s.start, d, mut scale)
+    rms(x, scale)
+}
+
+@derive(Copy)
+pub struct DeviceError { pub code: i32 }
+
+priv fn project(data: [u8], idx: Map<str, Span>, device: i32, name: str, x: Vec<f32>, width: u64, cols: u64)
+    -> Vec<f32> needs { Kernels } fails { Invalid, DeviceError } {
+    let .Some(s) = idx.get_cloned("${name}.weight") else { fail Invalid {} }
+    let rows = x.len() / width
+    let y: Vec<f32> = Vec.filled(rows * cols, 0.0)
+    // Core ML specializes one projection. The rest of the hybrid pass is CPU.
+    let target: i32 = if device == 3 && name != "layers.0.self_attn.q_proj" { 0 } else { device }
+    let code = Kernels.project(target, data[s.start..s.end], x, mut y, rows, width, cols)
+    if code != 0 { fail DeviceError { code } }
+    y
+}
+
+priv fn pooled(x: Vec<f32>, room: Room) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(room.sides.len() * 4096)
+    for i in 1..room.ends.len() {
+        for k in 0..4096 { out.push(x[room.ends[i] * 4096 + k]) }
+    }
+    out
+}
+
+priv fn header_row(x: Vec<f32>, room: Room) -> Vec<f32> {
+    let off = room.ends[0] * 4096
+    x.slice(off, off + 4096)
+}
+
+priv fn add_into(mut x: Vec<f32>, y: Vec<f32>) {
+    assert x.len() == y.len()
+    for i in 0..x.len() { x[i] += y[i] }
+}
+
+/// Qwen3-Embedding-8B: 32 query heads, 8 key/value heads, SwiGLU MLP.
+priv fn layers(data: [u8], idx: Map<str, Span>, w: Map<str, Vec<f32>>, device: i32,
+               room: Room, mut hidden: Vec<f32>, start: u64, end: u64, bias: Vec<f32>)
+    needs { Kernels } fails { Invalid, DeviceError } {
+    let evo: Vec<f32> = []
+    for i in start..end {
+        let p = "layers.$i"
+        let a = "${p}.self_attn"
+        let x = normalized(data, idx, "${p}.input_layernorm", hidden, 4096)?
+        if i == 20 { evo = evo_bias(w, pooled(x, room), header_row(x, room), room.mode) }
+        let q = project(data, idx, device, "${a}.q_proj", x, 4096, 4096)?
+        let k = project(data, idx, device, "${a}.k_proj", x, 4096, 1024)?
+        let v = project(data, idx, device, "${a}.v_proj", x, 4096, 1024)?
+        let qn = normalized(data, idx, "${a}.q_norm", q, 128)?
+        let kn = normalized(data, idx, "${a}.k_norm", k, 128)?
+        let y = attend(w, i, qn, kn, v, room.segments, room.positions, evo, bias, i >= 16 || room.sides.len() <= 4)
+        add_into(mut hidden, project(data, idx, device, "${a}.o_proj", y, 4096, 4096)?)
+        let h = normalized(data, idx, "${p}.post_attention_layernorm", hidden, 4096)?
+        let gate = project(data, idx, device, "${p}.mlp.gate_proj", h, 4096, 12288)?
+        let up = project(data, idx, device, "${p}.mlp.up_proj", h, 4096, 12288)?
+        for j in 0..gate.len() { gate[j] *= sigmoid(gate[j]) * up[j] }
+        add_into(mut hidden, project(data, idx, device, "${p}.mlp.down_proj", gate, 12288, 4096)?)
+    }
+}
+
+pub fn infer(data: [u8], idx: Map<str, Span>, w: Map<str, Vec<f32>>, device: i32,
+             room: Room, verb: str, left: u64, deep: bool)
+    -> Scores needs { Kernels } fails { Invalid, DeviceError } {
+    let n = room.sides.len()
+    let split = embed(data, idx, room)?
+    layers(data, idx, w, device, room, mut split, 0, 16, [])?
+    let local: Vec<f32> = if n > 4 { intrinsic(w, pooled(split, room), header_row(split, room)) } else { [] }
+    let rec = Recycle { bias: [], extra: [] }
+    let second = false
+    loop {
+        let h = split.clone()
+        layers(data, idx, w, device, room, mut h, 16, 36, rec.bias)?
+        let hidden = normalized(data, idx, "norm", h, 4096)?
+        let items = pooled(hidden, room)
+        let header = header_row(hidden, room)
+        let phr = phrases(w, hidden, room.segments)
+        if second { add_into(mut phr.extra, rec.extra) }
+        if n > 4 { add_into(mut phr.extra, linear(w, "intrinsic_branch.to_z0", local, 128)) }
+        let z = pairformer(w, items, header, room.sides, room.mode, phr.extra)
+        if n > 4 { z = fuse(w, z, local) }
+        if !deep || second { return heads(w, items, header, z, phr, local, verb, left) }
+        rec = recycle_pairs(w, z, n)
+        second = true
+    }
+}

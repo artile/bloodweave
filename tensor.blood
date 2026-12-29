@@ -5,6 +5,7 @@ pub extern service Kernels {
                rows: u64, width: u64, cols: u64) -> i32 = "bw_project"
 }
 
+@derive(Copy)
 pub struct Invalid {}
 
 @derive(Copy)

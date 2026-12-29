@@ -1,0 +1,21 @@
+namespace bloodweave
+
+test "packing resets position ids and pools the last token of each item" {
+    let room = pack([[4, 3], [7], [8, 9]], "order", 0)?
+    assert room.ids == [4, 3, 7, 151643, 8, 9, 151643]
+    assert room.segments == [0, 0, 1, 1, 2, 2, 2]
+    assert room.positions == [0, 1, 2, 3, 2, 3, 4]
+    assert room.ends == [1, 3, 6]
+    assert room.mode == 2
+}
+
+test "link keeps left and right items distinct" {
+    let room = pack([[7], [10], [11], [12]], "link", 1)?
+    assert room.sides == [0, 1, 1]
+    assert (try pack([[1], [4], [3]], "link", 2)).is_err()
+}
+
+test "oversized input and unknown verbs fail before inference" {
+    assert (try pack([[1], [4], [3]], "rank", 0)).is_err()
+    assert (try pack([[1], [4], Vec.filled(2048, 5)], "same", 0)).is_err()
+}
