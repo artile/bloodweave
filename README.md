@@ -5,6 +5,10 @@ Run [Weave-8B](https://github.com/keltokhy/weave) locally in
 and a plain-English rule. It can rank the list, match two sets, or estimate
 how each pair of texts relates.
 
+**Noncommercial use only.** Bloodweave is an independent port distributed
+under [CC BY-NC 4.0](#license-and-attribution). Model weights are downloaded
+separately.
+
 **Try it without downloading weights:** open [demos/index.html](demos/index.html)
 in a browser from your checkout. The eight interactive experiments replay
 [recorded model runs](demos/runs.js). Start with **Panic vs. harm** to see
@@ -153,11 +157,26 @@ The checkpoint test compares fast and deep order scores with saved
 references, plus matrix shapes and probability invariants for all five verbs.
 See [the experiment log](RESULTS.md) for hardware measurements and limits.
 
-## Attribution
+## License and attribution
 
-Weave-8B v0.1 code and checkpoint © 2026 Khaled Eltokhy,
-[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
-The checkpoint builds on Qwen/Qwen3-Embedding-8B. Bloodweave ports the
-model and adapts its execution for local BF16 storage and streamed
-projections. Keep use noncommercial unless separately licensed.
-Model files and hardware traces stay out of Git.
+Bloodweave © 2026 Thomas Aylott. Unless otherwise noted, the code,
+documentation and demos are licensed under [Creative Commons
+Attribution-NonCommercial 4.0 International](LICENSE) (CC BY-NC 4.0).
+You may share and adapt them for noncommercial purposes with attribution,
+a link to the license and an indication of changes. Provided without warranty.
+
+- [Weave-8B v0.1](https://github.com/keltokhy/weave/tree/e7641e6f7e81b41a5805a0d3adcae4a212c9694b)
+  © 2026 Khaled Eltokhy. Bloodweave ports the model to Blood and adapts
+  execution for mapped BF16 weights and streamed projections.
+  [Weave's license](https://github.com/keltokhy/weave/blob/e7641e6f7e81b41a5805a0d3adcae4a212c9694b/LICENSE)
+  covers both the code and the separately downloaded checkpoint.
+- [FedLock](https://github.com/keltokhy/fedlock-weave/tree/af9d697683ab5f9468ca79cb4684d58ea3ececb3)
+  © 2026 Khaled El-Tokhy. Bloodweave adapts its weighting rule to rank
+  one set of texts. [FedLock's license](https://github.com/keltokhy/fedlock-weave/blob/af9d697683ab5f9468ca79cb4684d58ea3ececb3/LICENSE)
+  and Weave's are both [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+  Commercial use requires separate permission from the relevant rights holders.
+- The checkpoint builds on [Qwen3-Embedding-8B](https://huggingface.co/Qwen/Qwen3-Embedding-8B)
+  ([Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)). No weights
+  or hardware traces are redistributed here.
+- [Inter](https://github.com/rsms/inter) © 2016 The Inter Project Authors
+  is distributed under the [SIL Open Font License 1.1](demos/Inter-LICENSE.txt).
