@@ -1,0 +1,296 @@
+namespace bloodweave
+
+/// Outputs are flattened in row-major item-pair order.
+pub struct Phrases {
+    pub extra: Vec<f32>
+    pub sign: Vec<f32>
+    pub presence: Vec<f32>
+    pub top: Vec<f32>
+}
+
+/// The bin arrays use item, bin, feature order. A singleton segment includes
+/// its pool token, matching the reference's effective-length rule.
+priv struct PhraseBins {
+    n: u64
+    k: u64
+    counts: Vec<f32>
+    topic: Vec<f32>
+    value: Vec<f32>
+}
+
+priv fn phrase_bins(w: Map<str, Vec<f32>>, hidden: Vec<f32>, segments: Vec<u64>) -> PhraseBins {
+    let n: u64 = 0
+    for s in segments { n = std.num.max(n, s) }
+    let starts: Vec<u64> = Vec.filled(n, segments.len())
+    let ends: Vec<u64> = Vec.filled(n, 0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for pos in 0..segments.len() {
+        let s = segments[pos]
+        if s > 0 {
+            let i = s - 1
+            starts[i] = std.num.min(starts[i], pos)
+            ends[i] = pos
+            seen[i] = true
+        }
+    }
+    let lengths: Vec<u64> = Vec.filled(n, 0)
+    let longest: u64 = 1
+    for i in 0..n {
+        if seen[i] {
+            let raw = ends[i] - starts[i] + 1
+            lengths[i] = if raw > 1 { raw - 1 } else { raw }
+            longest = std.num.max(longest, lengths[i])
+        }
+    }
+    let k = std.num.min(24, longest)
+    let counts: Vec<f32> = Vec.filled(n * k, 0.0)
+    let topic: Vec<f32> = Vec.filled(n * k * 128, 0.0)
+    let value: Vec<f32> = Vec.filled(n * k * 64, 0.0)
+    for pos in 0..segments.len() {
+        let s = segments[pos]
+        if s == 0 { continue }
+        let i = s - 1
+        let local = pos - starts[i]
+        let len = lengths[i]
+        if local >= len { continue }
+        let bin = if len > k { local * k / len } else { local }
+        let h = hidden.slice(pos * 4096, (pos + 1) * 4096)
+        let normalized = norm(w, "phrase_scorer.norm", h, 4096)
+        let t = linear(w, "phrase_scorer.topic_proj", normalized, 4096)
+        let v0 = linear(w, "phrase_scorer.val_proj", normalized, 4096)
+        let v = norm(w, "phrase_scorer.val_norm", v0, 64)
+        let b = i * k + bin
+        counts[b] += 1.0
+        for d in 0..128 { topic[b * 128 + d] += t[d] }
+        for d in 0..64 { value[b * 64 + d] += v[d] }
+    }
+    for b in 0..(n * k) {
+        if counts[b] == 0.0 { continue }
+        for d in 0..128 { topic[b * 128 + d] /= counts[b] }
+        for d in 0..64 { value[b * 64 + d] /= counts[b] }
+        for head in 0..4 {
+            let sq: f32 = 0.0
+            for d in 0..32 {
+                let x = topic[b * 128 + head * 32 + d]
+                sq += x * x
+            }
+            let scale = std.num.max(std.f32.sqrt(sq), 1.0e-12)
+            for d in 0..32 { topic[b * 128 + head * 32 + d] /= scale }
+        }
+    }
+    PhraseBins { n: n, k: k, counts: counts, topic: topic, value: value }
+}
+
+/// One directional pair: 128 comparison features then six similarities.
+priv fn phrase_direction(w: Map<str, Vec<f32>>, b: PhraseBins, i: u64, j: u64, align_temp: f32, pool_temp: f32) -> Vec<f32> {
+    let k = b.k
+    let aligned: Vec<f32> = Vec.filled(k * 64, 0.0)
+    let maxima: Vec<f32> = Vec.filled(k * 4, 0.0)
+    let avg: Vec<f32> = Vec.filled(k, 0.0)
+    for u in 0..k {
+        for h in 0..4 {
+            let sims: Vec<f32> = Vec.filled(k, -10000.0)
+            let largest: f32 = -10000.0
+            for v in 0..k {
+                if b.counts[j * k + v] == 0.0 { continue }
+                let s: f32 = 0.0
+                for d in 0..32 {
+                    s += b.topic[(i * k + u) * 128 + h * 32 + d] * b.topic[(j * k + v) * 128 + h * 32 + d]
+                }
+                sims[v] = s
+                largest = std.num.max(largest, s)
+            }
+            maxima[u * 4 + h] = std.num.clamp(largest, -1.0, 1.0)
+            avg[u] += maxima[u * 4 + h] * 0.25
+            let denom: f32 = 0.0
+            for v in 0..k {
+                if b.counts[j * k + v] > 0.0 {
+                    sims[v] = std.f32.exp((sims[v] - largest) * align_temp)
+                    denom += sims[v]
+                }
+            }
+            if denom > 0.0 {
+                for v in 0..k {
+                    if b.counts[j * k + v] == 0.0 { continue }
+                    let a = sims[v] / denom
+                    for d in 0..16 {
+                        aligned[u * 64 + h * 16 + d] += a * b.value[(j * k + v) * 64 + h * 16 + d]
+                    }
+                }
+            }
+        }
+    }
+    let largest: f32 = -10000.0
+    let count: f32 = 0.0
+    for u in 0..k {
+        if b.counts[i * k + u] > 0.0 {
+            largest = std.num.max(largest, avg[u])
+            count += 1.0
+        }
+    }
+    let weights: Vec<f32> = Vec.filled(k, 0.0)
+    let denom: f32 = 0.0
+    for u in 0..k {
+        if b.counts[i * k + u] > 0.0 {
+            weights[u] = std.f32.exp((avg[u] - largest) * pool_temp)
+            denom += weights[u]
+        }
+    }
+    let out: Vec<f32> = Vec.filled(134, 0.0)
+    if count == 0.0 { return out }
+    for u in 0..k {
+        if b.counts[i * k + u] == 0.0 { continue }
+        let wu = weights[u] / denom
+        out[128] += wu * avg[u]
+        out[129] += avg[u] / count
+        for h in 0..4 { out[130 + h] += wu * maxima[u * 4 + h] }
+        let cmp: Vec<f32> = Vec.filled(256, 0.0)
+        for d in 0..64 {
+            let q = b.value[(i * k + u) * 64 + d]
+            let c = aligned[u * 64 + d]
+            cmp[d] = q
+            cmp[64 + d] = c
+            cmp[128 + d] = q - c
+            cmp[192 + d] = q * c
+        }
+        let cn = norm(w, "phrase_scorer.cmp_mlp.0", cmp, 256)
+        let h1 = linear(w, "phrase_scorer.cmp_mlp.1", cn, 256)
+        for d in 0..h1.len() { h1[d] = gelu(h1[d]) }
+        let h2 = linear(w, "phrase_scorer.cmp_mlp.4", h1, 96)
+        for d in 0..64 {
+            let x = gelu(h2[d])
+            out[d] += wu * x
+            out[64 + d] += x / count
+        }
+    }
+    out
+}
+
+pub fn phrases(w: Map<str, Vec<f32>>, hidden: Vec<f32>, segments: Vec<u64>) -> Phrases {
+    let bins = phrase_bins(w, hidden, segments)
+    let n = bins.n
+    let extra: Vec<f32> = Vec.filled(n * n * 128, 0.0)
+    let sign: Vec<f32> = Vec.filled(n * n, 0.0)
+    let presence: Vec<f32> = Vec.filled(n * n, 0.0)
+    let top: Vec<f32> = Vec.filled(n * n, 0.0)
+    if n == 0 { return Phrases { extra: extra, sign: sign, presence: presence, top: top } }
+    let at = weight(w, "phrase_scorer.align_log_temp")
+    let pt = weight(w, "phrase_scorer.pool_log_temp")
+    let align_temp = std.num.clamp(std.f32.exp(at[0]), 1.0, 30.0)
+    let pool_temp = std.num.clamp(std.f32.exp(pt[0]), 1.0, 30.0)
+    let dirs: Vec<f32> = Vec.filled(n * n * 134, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let d = phrase_direction(w, bins, i, j, align_temp, pool_temp)
+            for x in 0..134 { dirs[(i * n + j) * 134 + x] = d[x] }
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let pair = i * n + j
+            let rev = j * n + i
+            let sym: Vec<f32> = Vec.filled(134, 0.0)
+            for x in 0..134 { sym[x] = 0.5 * (dirs[pair * 134 + x] + dirs[rev * 134 + x]) }
+            let f = sym.slice(0, 128)
+            let projected = linear(w, "phrase_scorer.to_pair", f, 128)
+            let sg = linear(w, "phrase_scorer.sign_head", f, 128)
+            let pr = linear(w, "phrase_scorer.pres_head", sym, 134)
+            for x in 0..128 { extra[pair * 128 + x] = projected[x] }
+            sign[pair] = sg[0]
+            presence[pair] = pr[0]
+            top[pair] = sym[128]
+        }
+    }
+    Phrases { extra: extra, sign: sign, presence: presence, top: top }
+}
+
+test "empty room" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    let p = phrases(w, [], [])
+    assert p.extra.len() == 0
+    assert p.top.len() == 0
+}
+
+test "alignment respects valid bins and normalizes directions" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("phrase_scorer.cmp_mlp.1.weight", Vec.filled(96 * 256, 0.0))
+    w.insert("phrase_scorer.cmp_mlp.4.weight", Vec.filled(64 * 96, 0.0))
+    let topics: Vec<f32> = Vec.filled(2 * 2 * 128, 0.0)
+    for h in 0..4 {
+        topics[h * 32] = 1.0
+        topics[128 + h * 32 + 1] = 1.0
+        topics[256 + h * 32] = 1.0
+    }
+    let bins = PhraseBins {
+        n: 2
+        k: 2
+        counts: [1.0, 1.0, 1.0, 0.0]
+        topic: topics
+        value: Vec.filled(2 * 2 * 64, 0.0)
+    }
+    let forward = phrase_direction(w, bins, 0, 1, 1.0, 1.0)
+    let reverse = phrase_direction(w, bins, 1, 0, 1.0, 1.0)
+    assert forward[129] > 0.4999 && forward[129] < 0.5001
+    assert forward[128] > 0.7310 && forward[128] < 0.7312
+    assert reverse[128] > 0.9999 && reverse[128] < 1.0001
+    assert reverse[129] > 0.9999 && reverse[129] < 1.0001
+}
+
+test "pooling excludes pool except for singleton and compresses long items" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("phrase_scorer.norm.weight", Vec.filled(4096, 1.0))
+    w.insert("phrase_scorer.norm.bias", Vec.filled(4096, 0.0))
+    w.insert("phrase_scorer.topic_proj.weight", Vec.filled(128 * 4096, 0.0))
+    w.insert("phrase_scorer.val_proj.weight", Vec.filled(64 * 4096, 0.0))
+    w.insert("phrase_scorer.val_norm.weight", Vec.filled(64, 1.0))
+    w.insert("phrase_scorer.val_norm.bias", Vec.filled(64, 0.0))
+    let segments: Vec<u64> = [0]
+    for _ in 0..27 { segments.push(1) }
+    segments.push(2)
+    let bins = phrase_bins(w, Vec.filled(segments.len() * 4096, 0.0), segments)
+    assert bins.n == 2 && bins.k == 24
+    let total: f32 = 0.0
+    for i in 0..24 { total += bins.counts[i] }
+    assert total == 26.0
+    assert bins.counts[0] == 2.0
+    assert bins.counts[23] == 1.0
+    assert bins.counts[24] == 1.0
+    assert bins.counts[25] == 0.0
+}
+
+test "pair outputs are symmetric and keep head biases" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("phrase_scorer.norm.weight", Vec.filled(4096, 1.0))
+    w.insert("phrase_scorer.norm.bias", Vec.filled(4096, 0.0))
+    let topic: Vec<f32> = Vec.filled(128 * 4096, 0.0)
+    for h in 0..4 {
+        topic[(h * 32) * 4096] = 1.0
+        topic[(h * 32 + 1) * 4096 + 1] = 1.0
+    }
+    w.insert("phrase_scorer.topic_proj.weight", topic)
+    w.insert("phrase_scorer.val_proj.weight", Vec.filled(64 * 4096, 0.0))
+    w.insert("phrase_scorer.val_norm.weight", Vec.filled(64, 1.0))
+    w.insert("phrase_scorer.val_norm.bias", Vec.filled(64, 0.0))
+    w.insert("phrase_scorer.align_log_temp", [0.0])
+    w.insert("phrase_scorer.pool_log_temp", [0.0])
+    w.insert("phrase_scorer.cmp_mlp.0.weight", Vec.filled(256, 1.0))
+    w.insert("phrase_scorer.cmp_mlp.0.bias", Vec.filled(256, 0.0))
+    w.insert("phrase_scorer.cmp_mlp.1.weight", Vec.filled(96 * 256, 0.0))
+    w.insert("phrase_scorer.cmp_mlp.1.bias", Vec.filled(96, 0.0))
+    w.insert("phrase_scorer.cmp_mlp.4.weight", Vec.filled(64 * 96, 0.0))
+    w.insert("phrase_scorer.cmp_mlp.4.bias", Vec.filled(64, 0.0))
+    w.insert("phrase_scorer.to_pair.weight", Vec.filled(128 * 128, 0.0))
+    w.insert("phrase_scorer.sign_head.weight", Vec.filled(128, 0.0))
+    w.insert("phrase_scorer.sign_head.bias", [2.0])
+    w.insert("phrase_scorer.pres_head.weight", Vec.filled(134, 0.0))
+    w.insert("phrase_scorer.pres_head.bias", [3.0])
+    let hidden: Vec<f32> = Vec.filled(3 * 4096, 0.0)
+    hidden[4096] = 1.0
+    hidden[8193] = 1.0
+    let p = phrases(w, hidden, [0, 1, 2])
+    assert p.extra.len() == 512 && p.sign.len() == 4
+    assert p.sign[1] == 2.0 && p.presence[2] == 3.0
+    assert p.top[0] > 0.999 && p.top[3] > 0.999
+    assert p.top[1] == p.top[2]
+    for d in 0..128 { assert p.extra[128 + d] == p.extra[256 + d] }
+}
