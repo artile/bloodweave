@@ -56,12 +56,15 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsInstance(engine.model._unwrap_qwen3_core().layers[0].self_attn.q_proj, nn.Linear)
             result = engine.order(["red", "blue"], "sort colors")
             self.assertEqual(len(result.ranking), 2)
-            if torch.cuda.is_available():
+            for device, available in (("cuda", torch.cuda.is_available()),
+                                      ("mps", torch.backends.mps.is_available())):
+                if not available:
+                    continue
                 with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
-                    cuda_engine = runtime.load_model(str(path), "cuda")
-                cuda_result = cuda_engine.order(["red", "blue"], "sort colors")
-                self.assertEqual(len(cuda_result.ranking), 2)
-                self.assertEqual(cuda_engine.model.backbone.embed_tokens.weight.device.type, "cpu")
+                    accelerated = runtime.load_model(str(path), device)
+                result = accelerated.order(["red", "blue"], "sort colors")
+                self.assertEqual(len(result.ranking), 2)
+                self.assertEqual(accelerated.model.backbone.embed_tokens.weight.device.type, "cpu")
 
     def test_checkpoint_rope_parameters_override_old_transformers_default(self):
         config = SimpleNamespace(rope_theta=10000.0)
@@ -97,6 +100,8 @@ class RuntimeTests(unittest.TestCase):
         original = layer.weight
         expected = nn.functional.linear(torch.ones(1, 3), layer.weight.float(), layer.bias.float())
         runtime._stream_module(layer, torch.device("cpu"))
+        # Other hooks and state_dict readers must see the original mapped weight.
+        layer.register_forward_pre_hook(lambda mod, args: self.assertIs(mod.weight, original))
         actual = layer(torch.ones(1, 3))
         torch.testing.assert_close(actual, expected)
         self.assertIs(layer.weight, original)

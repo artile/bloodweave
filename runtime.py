@@ -12,34 +12,16 @@ import torch
 from torch import nn
 
 
-def _stream_module(module: nn.Module, device: torch.device) -> None:
-    """Stage a projection for one call, restoring the original mapped parameters."""
-    originals = dict(module._parameters)
-    active = False
+def _stream_module(module: nn.Linear, device: torch.device) -> None:
+    """Keep mapped parameters intact; stage only this linear operation."""
+    def project(input):
+        weight = module.weight.to(device=device, dtype=torch.float32)
+        bias = module.bias
+        if bias is not None:
+            bias = bias.to(device=device, dtype=torch.float32)
+        return nn.functional.linear(input, weight, bias)
 
-    def before(mod, args):
-        nonlocal active
-        if active:
-            raise RuntimeError("Concurrent use of a streamed model is not supported")
-        active = True
-        try:
-            for name, parameter in originals.items():
-                if parameter is not None:
-                    mod._parameters[name] = nn.Parameter(
-                        parameter.to(device=device, dtype=torch.float32), requires_grad=False
-                    )
-        except BaseException:
-            mod._parameters.update(originals)
-            active = False
-            raise
-
-    def after(mod, args, output):
-        nonlocal active
-        mod._parameters.update(originals)
-        active = False
-
-    module.register_forward_pre_hook(before)
-    module.register_forward_hook(after, always_call=True)
+    module.forward = project
 
 
 def _stream_embedding(module: nn.Embedding, device: torch.device) -> None:
