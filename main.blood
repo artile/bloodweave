@@ -59,7 +59,22 @@ pub fn reduce(input: Input) -> Option<Vec<f64>> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, Kernels } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            if args[0] == "--help" {
+                std.sys.Stdio.eprintln(usage())
+                return 0
+            }
+            return try { run(args)?; 0 } catch {
+                DeviceError { code } => { std.sys.Stdio.eprintln("projection failed ($code); check device and libraries"); 1 },
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("file or stream error: $path"); 1 },
+                std.os.Errno { .. } => { std.sys.Stdio.eprintln("failed to map checkpoint"); 1 },
+                std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON input or checkpoint header"); 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid encoding"); 1 },
+                Invalid { .. } => { std.sys.Stdio.eprintln("invalid input, model or options\n${usage()}"); 1 },
+            }
+        }
         // Two dense 200 x 200 matrices of decimal floats fit well under 4 MiB.
         let bytes = try { std.sys.Stdio.read_all_bytes(4194304)? } catch {
             std.sys.IoError { .. } => {

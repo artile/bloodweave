@@ -21,6 +21,15 @@ test "reject truncated checkpoints before indexing data" {
     assert idx.is_none()
 }
 
+test "reject incompatible checkpoint schemas before evaluating a layer" {
+    let bytes: Vec<u8> = [97, 98, 99]
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    check_layout(bytes, 3, 3, abc)?
+    assert (try check_layout(bytes, 4, 3, abc)).is_err()
+    assert (try check_layout(bytes, 3, 4, abc)).is_err()
+    assert (try check_layout(bytes, 3, 2, abc)).is_err()
+}
+
 test "native CPU projection expands BF16 with the correct byte order" {
     let bytes: Vec<u8> = [128, 63, 0, 64, 64, 64, 128, 64]
     let input: Vec<f32> = [1.0, 2.0]

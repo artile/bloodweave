@@ -1,10 +1,7 @@
-.venv/
 .cuda/
 .weights/
 build/
-__pycache__/
 *.safetensors
 *.mlpackage/
 *.mlmodelc/
-.pytest_cache/
 .blood/

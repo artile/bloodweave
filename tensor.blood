@@ -14,6 +14,15 @@ pub struct Span {
     pub end: u64
 }
 
+/// This loader specializes the exact names, dimensions and offsets of v0.1.
+/// Check the header only; weights.sha256 covers the full download separately.
+pub fn check_layout(data: [u8], size: u64, header: u64, expected: str) fails { Invalid } {
+    if data.len != size || header > size { fail Invalid {} }
+    let bytes: Vec<u8> = []
+    for byte in std.crypto.sha256(data[0..header]) { bytes.push(byte) }
+    if std.text.to_hex(bytes) != expected { fail Invalid {} }
+}
+
 /// Validate byte offsets before lending mapped bytes to the projection kernel.
 pub fn index_file(data: [u8], dtype: str) -> Map<str, Span> fails { Invalid, std.json.Bad, std.Malformed } {
     if data.len < 8 { fail Invalid {} }

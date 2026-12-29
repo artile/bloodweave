@@ -67,7 +67,7 @@ pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f3
             for j in 0..n {
                 let ij = i * n + j
                 logits[ij] = 0.5 * (raw[ij] + raw[j * n + i]) + scale * cos[ij] + bias
-                probs[ij] = sigmoid(logits[ij])
+                probs[ij] = if i == j { 1.0 } else { sigmoid(logits[ij]) }
             }
         }
     }
