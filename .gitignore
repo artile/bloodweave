@@ -1,4 +1,5 @@
 .venv/
+.cuda/
 .weights/
 build/
 __pycache__/

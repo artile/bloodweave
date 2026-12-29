@@ -1,0 +1,32 @@
+namespace bloodweave
+
+test "matrix projection uses row-major weights and output bias" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("p.weight", [1.0, 2.0, 3.0, 4.0])
+    w.insert("p.bias", [0.5, -0.5])
+    let y = linear(w, "p", [1.0, 2.0, 2.0, 1.0], 2)
+    assert y[0] == 5.5 && y[1] == 10.5 && y[2] == 4.5 && y[3] == 9.5
+}
+
+test "RMS normalization and tanh-free GELU" {
+    let x = rms([3.0, 4.0], [1.0, 2.0])
+    assert (x[0] - 0.848528).abs() < 0.00001
+    assert (x[1] - 2.262742).abs() < 0.00001
+    assert (gelu(1.0) - 0.841345).abs() < 0.00001
+}
+
+test "reject truncated checkpoints before indexing data" {
+    let bytes: Vec<u8> = [255, 255, 255, 255, 255, 255, 255, 255]
+    let idx: Option<Map<str, Span>> = try index_file(bytes.view_of(), "BF16")
+    assert idx.is_none()
+}
+
+test "native CPU projection expands BF16 with the correct byte order" {
+    let bytes: Vec<u8> = [128, 63, 0, 64, 64, 64, 128, 64]
+    let input: Vec<f32> = [1.0, 2.0]
+    let out: Vec<f32> = [0.0, 0.0]
+    provide { Kernels } {
+        assert Kernels.project(0, bytes, input, mut out, 1, 2, 2) == 0
+        assert out[0] == 5.0 && out[1] == 11.0
+    }
+}

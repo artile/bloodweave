@@ -3,4 +3,13 @@ Package {
     toolchain: "0.0.26"
     src: "."
     entry: "bloodweave.main"
+    ffi: Ffi {
+        symbols: ["bw_project"]
+        linux: Link { c_sources: ["project.c", "cuda.c"], libs: ["openblas", "dl"] }
+        macos: Link {
+            c_sources: ["project.c", "apple.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Accelerate", "Foundation", "Metal", "CoreML"]
+        }
+    }
 }

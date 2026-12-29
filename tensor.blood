@@ -1,0 +1,109 @@
+namespace bloodweave
+
+pub extern service Kernels {
+    fn project(device: i32, weights: [u8], input: [f32], mut output: [f32],
+               rows: u64, width: u64, cols: u64) -> i32 = "bw_project"
+}
+
+pub struct Invalid {}
+
+@derive(Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Validate byte offsets before lending mapped bytes to the projection kernel.
+pub fn index_file(data: [u8], dtype: str) -> Map<str, Span> fails { Invalid, std.json.Bad, std.Malformed } {
+    if data.len < 8 { fail Invalid {} }
+    let len = std.bytes.load_u64_le(data, 0)
+    if len > data.len - 8 || len > 16777216 { fail Invalid {} }
+    let base = len + 8
+    let cursor = std.json.Cursor.new(data[8..base])
+    let spans: Map<str, Span> = Map.new()
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let name = std.text.from_utf8_slice(field.key_raw)?
+        if name == "__metadata__" { continue }
+        if field.value.field("dtype")?.as_str()? != dtype || spans.contains(name) { fail Invalid {} }
+        let offsets = field.value.field("data_offsets")?
+        let start = offsets.index(0)?.as_u64()?
+        let end = offsets.index(1)?.as_u64()?
+        if start >= end || end > data.len - base { fail Invalid {} }
+        spans.insert(name, Span { start: base + start, end: base + end })
+    }
+    spans
+}
+
+pub fn load_head(data: [u8]) -> Map<str, Vec<f32>> fails { Invalid, std.json.Bad, std.Malformed } {
+    let spans = index_file(data, "F32")?
+    let w: Map<str, Vec<f32>> = Map.new()
+    for name in spans.keys_view() {
+        let .Some(s) = spans.get_cloned(name) else { fail Invalid {} }
+        let bytes = s.end - s.start
+        if bytes % 4 != 0 { fail Invalid {} }
+        let v: Vec<f32> = Vec.with_capacity(bytes / 4)
+        for i in 0..(bytes / 4) {
+            v.push(std.f32.from_bits(std.bytes.load_u32_le(data, s.start + i * 4)))
+        }
+        w.insert(name.clone(), v)
+    }
+    w
+}
+
+pub fn weight(w: Map<str, Vec<f32>>, name: str) -> Vec<f32> {
+    let .Some(v) = w.get_cloned(name) else { assert false; return [] }
+    v
+}
+
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+pub fn gelu(x: f32) -> f32 { x * 0.5 * (1.0 + (x * 0.70710678118).erf()) }
+
+pub fn rms(x: Vec<f32>, scale: Vec<f32>) -> Vec<f32> {
+    let d = scale.len()
+    let y: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for row in 0..(x.len() / d) {
+        let off = row * d
+        let sum: f32 = 0.0
+        for j in 0..d { sum += x[off + j] * x[off + j] }
+        let inv = 1.0 / (sum / d.to_f32() + 0.000001).sqrt()
+        for j in 0..d { y[off + j] = x[off + j] * inv * scale[j] }
+    }
+    y
+}
+
+pub fn norm(w: Map<str, Vec<f32>>, prefix: str, x: Vec<f32>, width: u64) -> Vec<f32> {
+    let scale = weight(w, "${prefix}.weight")
+    let bias = weight(w, "${prefix}.bias")
+    let y: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for row in 0..(x.len() / width) {
+        let off = row * width
+        let mean: f32 = 0.0
+        for j in 0..width { mean += x[off + j] }
+        mean /= width.to_f32()
+        let sum: f32 = 0.0
+        for j in 0..width {
+            let v = x[off + j] - mean
+            sum += v * v
+        }
+        let inv = 1.0 / (sum / width.to_f32() + 0.00001).sqrt()
+        for j in 0..width { y[off + j] = (x[off + j] - mean) * inv * scale[j] + bias[j] }
+    }
+    y
+}
+
+pub fn linear(w: Map<str, Vec<f32>>, prefix: str, x: Vec<f32>, width: u64) -> Vec<f32> {
+    let .Some(matrix) = w.get_view("${prefix}.weight") else { assert false; return [] }
+    let bias = w.get("${prefix}.bias") ?? []
+    let cols = matrix.len() / width
+    let rows = x.len() / width
+    let out: Vec<f32> = Vec.with_capacity(rows * cols)
+    for i in 0..rows {
+        for j in 0..cols {
+            let v: f32 = if bias.is_empty() { 0.0 } else { bias[j] }
+            for k in 0..width { v += x[i * width + k] * matrix[j * width + k] }
+            out.push(v)
+        }
+    }
+    out
+}
