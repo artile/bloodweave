@@ -1,0 +1,208 @@
+namespace bloodweave
+
+priv fn byte_symbol(b: u8) -> str {
+    let n = b.to_u64()
+    if ((n >= 33 && n <= 126) || (n >= 161 && n <= 172) || n >= 174) {
+        return std.text.from_scalar(n.to_u32())
+    }
+    let rank: u64 = if (n < 33) { n } else if (n < 161) { n - 94 } else { n - 106 }
+    std.text.from_scalar((256 + rank).to_u32())
+}
+
+priv fn kind(b: u8) -> u64 {
+    if (std.text.is_ascii_alpha(b) || b >= 128) { return 1 }
+    if (std.text.is_ascii_digit(b)) { return 2 }
+    if (std.text.is_ascii_space(b)) { return 3 }
+    4
+}
+
+priv fn piece_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let b = s.byte(start)
+    if (b == 39 && start + 1 < n) {
+        let c = std.text.ascii_lower(s.byte(start + 1))
+        if (c == 115 || c == 116 || c == 109 || c == 100) { return start + 2 }
+        if (start + 2 < n) {
+            let d = std.text.ascii_lower(s.byte(start + 2))
+            if ((c == 114 && d == 101) || (c == 118 && d == 101) || (c == 108 && d == 108)) { return start + 3 }
+        }
+    }
+    let i = start
+    if (kind(b) != 1 && kind(b) != 2 && b != 10 && b != 13 && start + 1 < n && kind(s.byte(start + 1)) == 1) { i += 1 }
+    let k = kind(s.byte(i))
+    if (k == 2) { return i + 1 }
+    if (k == 1) {
+        i += 1
+        while (i < n && kind(s.byte(i)) == 1) { i += 1 }
+        return i
+    }
+    if (k == 4 || (b == 32 && i + 1 < n && kind(s.byte(i + 1)) == 4)) {
+        if (b == 32) { i += 1 }
+        while (i < n && kind(s.byte(i)) == 4) { i += 1 }
+        while (i < n && (s.byte(i) == 10 || s.byte(i) == 13)) { i += 1 }
+        return i
+    }
+    i += 1
+    while (i < n && kind(s.byte(i)) == 3) { i += 1 }
+    if (i < n && i > start + 1 && s.byte(i - 1) == 32 && kind(s.byte(i)) == 1) { return i - 1 }
+    i
+}
+
+priv fn emit_piece(s: str, from: u64, to: u64, vocab: Map<str, u64>, ranks: Map<str, u64>, mut out: Vec<u64>) -> bool {
+    let parts: Vec<str> = []
+    for i in from..to { parts.push(byte_symbol(s.byte(i))) }
+    while (parts.len() > 1) {
+        let best = std.u64.MAX
+        let at = std.u64.MAX
+        for i in 0..parts.len() - 1 {
+            let key = parts[i].clone()
+            key.push(" ")
+            key.push(parts[i + 1])
+            if (ranks.lookup(key) is .Some(rank)) {
+                if (rank < best) { best = rank
+                    at = i }
+            }
+        }
+        if (at == std.u64.MAX) { break }
+        let next: Vec<str> = []
+        let i: u64 = 0
+        while (i < parts.len()) {
+            let p = parts[i].clone()
+            if (i == at) { p.push(parts[i + 1])
+                i += 1 }
+            next.push(p)
+            i += 1
+        }
+        parts = next
+    }
+    for p in parts {
+        if (vocab.lookup(p) is .Some(id)) { out.push(id) } else { return false }
+    }
+    true
+}
+
+/// Qwen byte BPE without padding or automatic post-processing.
+/// The pre-splitter is optimized for ASCII and does not perform NFC
+/// normalization; non-ASCII character classes are approximated.
+pub fn tokenize(model: str, texts: Vec<str>) -> Vec<Vec<u64>> {
+    let doc = std.json.Doc.parse(model) catch { std.json.Bad { .. } => return [] }
+    let root = doc.root()
+    let .Some(m) = root.get("model") else { return [] }
+    let .Some(t) = m.get("type") else { return [] }
+    if (t.as_str() != .Some("BPE")) { return [] }
+    let .Some(v) = m.get("vocab") else { return [] }
+    let .Some(ms) = m.get("merges") else { return [] }
+    if (!v.is_object() || !ms.is_array()) { return [] }
+    if (v.len() == 0) { return [] }
+    let vocab: Map<str, u64> = Map.new()
+    let fields = v.fields()
+    while (fields.next(v) is .Some(f)) {
+        let .Some(id) = f.value.as_u64() else { return [] }
+        vocab.insert(f.key_str(), id)
+    }
+    let ranks: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    let merges = ms.elems()
+    while (merges.next(ms) is .Some(pair)) {
+        let .Some(a) = pair.at(0) else { return [] }
+        let .Some(b) = pair.at(1) else { return [] }
+        let .Some(left) = a.as_str() else { return [] }
+        let .Some(right) = b.as_str() else { return [] }
+        let key = left.clone()
+        key.push(" ")
+        key.push(right)
+        ranks.insert(key, i)
+        i += 1
+    }
+    let special: Map<str, u64> = Map.new()
+    if (root.get("added_tokens") is .Some(added)) {
+        let tokens = added.elems()
+        while (tokens.next(added) is .Some(item)) {
+                if (item.get("content") is .Some(c)) {
+                    if (item.get("id") is .Some(d)) {
+                        if (c.as_str() is .Some(content)) {
+                            if (d.as_u64() is .Some(id)) { special.insert(content, id) }
+                        }
+                    }
+                }
+        }
+    }
+    let result: Vec<Vec<u64>> = []
+    for text in texts {
+        let out: Vec<u64> = []
+        let pos: u64 = 0
+        while (pos < text.len()) {
+            let matched: u64 = 0
+            let special_id: u64 = 0
+            for token in special.keys_view() {
+                if (token.len() > matched && std.text.matches_at(text, pos, token)) {
+                    matched = token.len()
+                    special_id = special.lookup(token) ?? 0
+                }
+            }
+            if (matched > 0) {
+                out.push(special_id)
+                pos += matched
+                continue
+            }
+            let end = piece_end(text, pos)
+            let scan = pos + 1
+            while (scan < end) {
+                for token in special.keys_view() {
+                    if (std.text.matches_at(text, scan, token)) { end = scan
+                        break }
+                }
+                scan += 1
+            }
+            if (!emit_piece(text, pos, end, vocab, ranks, mut out)) { return [] }
+            pos = end
+        }
+        result.push(out)
+    }
+    result
+}
+
+test "rejects invalid tokenizer" {
+    assert tokenize("{}", ["hello"]).len() == 0
+}
+
+test "merges and added tokens" {
+    let model = """
+        {"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},"added_tokens":[{"content":"<x>","id":3}]}
+        """
+    let ids = tokenize(model, ["ab<x>ba", ""])
+    assert ids.len() == 2
+    assert ids[0] == [2, 3, 1, 0]
+    assert ids[1].len() == 0
+}
+
+test "policy fixture" {
+    provide { std.sys.Host } {
+        let model = std.sys.Fs.read_text(".weights/backbone/tokenizer.json") ?? ""
+        if (model.is_empty()) { return }
+        let policy = std.sys.Fs.read_text("policy.json") ?? ""
+        if (!policy.is_empty()) {
+            let items = std.json.decode<Vec<str>>(policy) ?? []
+            assert items == [
+                "Cut interest rates now to support employment.",
+                "Raise rates sharply to bring inflation down.",
+                "Keep rates unchanged while we assess the data.",
+            ]
+        }
+        let texts: Vec<str> = [
+            "Instruct: A favors tighter monetary policy than B\nQuery: ",
+            "Cut interest rates now to support employment.",
+            "Raise rates sharply to bring inflation down.",
+            "Keep rates unchanged while we assess the data.",
+        ]
+        let ids = tokenize(model, texts)
+        assert ids.len() == 4
+        assert ids[0].len() + ids[1].len() + ids[2].len() + ids[3].len() == 39
+        assert ids[0] == [641, 1235, 25, 362, 53847, 62962, 32284, 4842, 1091, 425, 198, 2859, 25, 220]
+        assert ids[1] == [37666, 2734, 7813, 1431, 311, 1824, 14402, 13]
+        assert ids[2] == [93101, 7813, 45373, 311, 4446, 24527, 1495, 13]
+        assert ids[3] == [19434, 7813, 34857, 1393, 582, 8552, 279, 821, 13]
+        let special = tokenize(model, ["a<|endoftext|>b"])
+        assert special[0] == [64, 151643, 65]
+    }
+}
