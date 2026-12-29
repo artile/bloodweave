@@ -1,0 +1,221 @@
+namespace bloodweave
+
+pub struct Phrases {
+    pub extra: Vec<f32>
+    pub sign: Vec<f32>
+    pub presence: Vec<f32>
+    pub top: Vec<f32>
+}
+
+pub struct Scores {
+    pub logits: Vec<f32>
+    pub probs: Vec<f32>
+    pub comparable: Vec<f32>
+    pub unmatched: Vec<f32>
+}
+
+pub fn heads(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, z: Vec<f32>, phr: Phrases, local: Vec<f32>, verb: str, left: u64) -> Scores {
+    let n = items.len() / 4096
+    let count = n * n
+    let logits: Vec<f32> = Vec.filled(count, 0.0)
+    let probs: Vec<f32> = Vec.filled(count, 0.0)
+    let comparable: Vec<f32> = []
+    if verb == "order" {
+        let raw = linear(w, "head_order", z, 128)
+        let comp = linear(w, "head_comparable", z, 128)
+        let hdrnorm = norm(w, "order_norm", header, 4096)
+        let dir = linear(w, "order_hdr_proj", hdrnorm, 4096)
+        let inorm = norm(w, "order_norm", items, 4096)
+        let proj = linear(w, "order_item_proj", inorm, 4096)
+        let dn: f32 = 0.0
+        for k in 0..256 { dn += dir[k] * dir[k] }
+        dn = std.num.max(dn.sqrt(), 0.000000000001)
+        let mean: Vec<f32> = Vec.filled(256, 0.0)
+        if n > 0 {
+            for i in 0..n {
+                for k in 0..256 { mean[k] += proj[i * 256 + k] / n.to_f32() }
+            }
+        }
+        let pot: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let ns: f32 = 0.0
+            let dot: f32 = 0.0
+            for k in 0..256 {
+                let v = proj[i * 256 + k] - mean[k]
+                ns += v * v
+                dot += dir[k] * v
+            }
+            pot[i] = dot / (dn * std.num.max(ns.sqrt(), 0.000000000001))
+        }
+        let scale = weight(w, "order_direct_scale")[0]
+        for i in 0..n {
+            for j in 0..n {
+                let ij = i * n + j
+                let ji = j * n + i
+                logits[ij] = 0.5 * (raw[ij] - raw[ji]) + scale * (pot[i] - pot[j])
+                probs[ij] = sigmoid(logits[ij])
+                comparable.push(sigmoid(0.5 * (comp[ij] + comp[ji])))
+            }
+        }
+        return Scores { logits: logits, probs: probs, comparable: comparable, unmatched: [] }
+    }
+    let hn: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        for k in 0..4096 { hn[i] += items[i * 4096 + k] * items[i * 4096 + k] }
+        hn[i] = std.num.max(hn[i].sqrt(), 0.000000000001)
+    }
+    let cos: Vec<f32> = Vec.filled(count, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let v: f32 = 0.0
+            for k in 0..4096 { v += items[i * 4096 + k] * items[j * 4096 + k] }
+            cos[i * n + j] = v / (hn[i] * hn[j])
+        }
+    }
+    if verb == "same" {
+        let raw = linear(w, "head_same", z, 128)
+        let scale = weight(w, "same_cos_scale")[0]
+        let bias = weight(w, "same_cos_bias")[0]
+        for i in 0..n {
+            for j in 0..n {
+                let ij = i * n + j
+                logits[ij] = 0.5 * (raw[ij] + raw[j * n + i]) + scale * cos[ij] + bias
+                probs[ij] = sigmoid(logits[ij])
+            }
+        }
+    }
+    if verb == "edge" {
+        let raw = linear(w, "head_edge", z, 128)
+        let h = norm(w, "edge_cos_film.0", header, 4096)
+        let film = linear(w, "edge_cos_film.1", h, 4096)
+        for i in 0..count {
+            logits[i] = raw[i] + film[0] * cos[i] + film[1]
+            probs[i] = sigmoid(logits[i])
+        }
+    }
+    if verb == "stance" {
+        let pres = linear(w, "head_edge_presence", z, 128)
+        let sign = linear(w, "head_edge_sign", z, 128)
+        let h = norm(w, "edge_pres_cos_film.0", header, 4096)
+        let film = linear(w, "edge_pres_cos_film.1", h, 4096)
+        let sh = norm(w, "stance_film.0", header, 4096)
+        let gate = linear(w, "stance_film.1", sh, 4096)
+        let sx = norm(w, "stance_norm", items, 4096)
+        let sv = linear(w, "stance_proj", sx, 4096)
+        let mean: Vec<f32> = Vec.filled(512, 0.0)
+        if n > 0 {
+            for i in 0..n {
+                for k in 0..512 { mean[k] += sv[i * 512 + k] / n.to_f32() }
+            }
+        }
+        let sm: Vec<f32> = Vec.filled(n * 512, 0.0)
+        for i in 0..n {
+            let ss: f32 = 0.0
+            for k in 0..512 {
+                let x = (sv[i * 512 + k] - mean[k]) * (1.0 + gate[k].tanh())
+                sm[i * 512 + k] = x
+                ss += x * x
+            }
+            let den = std.num.max(ss.sqrt(), 0.000000000001)
+            for k in 0..512 { sm[i * 512 + k] /= den }
+        }
+        let dp: Vec<f32> = Vec.filled(count, 0.0)
+        let ds: Vec<f32> = Vec.filled(count, 0.0)
+        if local.len() == count * 128 && count > 0 {
+            let feat: Vec<f32> = []
+            for i in 0..count {
+                for k in 0..128 { feat.push(local[i * 128 + k]) }
+                for k in 0..128 { feat.push(z[i * 128 + k]) }
+            }
+            dp = linear(w, "intrinsic_branch.pres_res_head", feat, 256)
+            ds = linear(w, "intrinsic_branch.sign_res_head", feat, 256)
+        }
+        let sc = weight(w, "stance_scale")[0]
+        let bias = weight(w, "stance_bias")[0]
+        probs.clear()
+        for i in 0..n {
+            for j in 0..n {
+                let ij = i * n + j
+                let c: f32 = 0.0
+                for k in 0..512 { c += sm[i * 512 + k] * sm[j * 512 + k] }
+                let pl = pres[ij] + film[0] * cos[ij] + film[1] + (if phr.presence.len() == count { phr.presence[ij] } else { 0.0 }) + dp[ij]
+                let sl = sign[ij] + sc * c + bias + (if phr.sign.len() == count { phr.sign[ij] } else { 0.0 }) + ds[ij]
+                logits[ij] = sl
+                let pp = if n == 2 { sigmoid(pl / 0.7232 - 0.1514) } else { sigmoid(pl / 0.412 + 1.3167) }
+                let ps = if n == 2 { sigmoid(sl / 0.7214 + 0.2) } else { sigmoid(sl / 0.5912 + 0.2) }
+                probs.push(pp * ps)
+                probs.push(pp * (1.0 - ps))
+                probs.push(1.0 - pp)
+            }
+        }
+    }
+    if verb == "link" {
+        let nr = n - left
+        let raw = linear(w, "head_link", z, 128)
+        let ul = linear(w, "head_unmatched_left", items, 4096)
+        let ur = linear(w, "head_unmatched_right", items, 4096)
+        let scale = weight(w, "link_cos_scale")[0]
+        let bias = weight(w, "link_cos_bias")[0]
+        for i in 0..count { logits[i] = raw[i] + scale * cos[i] + bias }
+        probs.clear()
+        let unmatched: Vec<f32> = Vec.filled(n, 1.0)
+        if left > 0 && nr > 0 {
+            let la: Vec<f32> = Vec.filled(left, 0.0)
+            let lb: Vec<f32> = Vec.filled(nr, 0.0)
+            for iter in 0..200 {
+                for i in 0..left {
+                    let mx: f32 = -1000000000.0
+                    for j in 0..nr {
+                        mx = std.num.max(mx, logits[i * n + left + j] - ul[i] - ur[left + j] + lb[j])
+                    }
+                    let sum: f32 = 0.0
+                    for j in 0..nr {
+                        sum += (logits[i * n + left + j] - ul[i] - ur[left + j] + lb[j] - mx).exp()
+                    }
+                    let ls = mx + sum.ln()
+                    la[i] = if ls > 20.0 { -ls } else {
+                        let x = 0.5 * ls.exp()
+                        -(x + (x * x + 1.0).sqrt()).ln()
+                    }
+                }
+                for j in 0..nr {
+                    let mx: f32 = -1000000000.0
+                    for i in 0..left {
+                        mx = std.num.max(mx, logits[i * n + left + j] - ul[i] - ur[left + j] + la[i])
+                    }
+                    let sum: f32 = 0.0
+                    for i in 0..left {
+                        sum += (logits[i * n + left + j] - ul[i] - ur[left + j] + la[i] - mx).exp()
+                    }
+                    let ls = mx + sum.ln()
+                    lb[j] = if ls > 20.0 { -ls } else {
+                        let x = 0.5 * ls.exp()
+                        -(x + (x * x + 1.0).sqrt()).ln()
+                    }
+                }
+            }
+            for i in 0..left {
+                unmatched[i] = (2.0 * la[i]).exp()
+                for j in 0..nr {
+                    probs.push((logits[i * n + left + j] - ul[i] - ur[left + j] + la[i] + lb[j]).exp())
+                }
+            }
+            for j in 0..nr { unmatched[left + j] = (2.0 * lb[j]).exp() }
+        }
+        return Scores { logits: logits, probs: probs, comparable: [], unmatched: unmatched }
+    }
+    Scores { logits: logits, probs: probs, comparable: comparable, unmatched: [] }
+}
+
+test "same head keeps symmetric pair scores" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("head_same.weight", Vec.filled(128, 0.0))
+    w.insert("head_same.bias", [0.0])
+    w.insert("same_cos_scale", [0.0])
+    w.insert("same_cos_bias", [0.0])
+    let p = Phrases { extra: [], sign: [], presence: [], top: [] }
+    let s = heads(w, Vec.filled(8192, 0.0), Vec.filled(4096, 0.0), Vec.filled(512, 0.0), p, [], "same", 0)
+    assert(s.logits.len() == 4)
+    assert(s.logits[1] == s.logits[2])
+    assert(s.probs[1] == s.probs[2])
+}
