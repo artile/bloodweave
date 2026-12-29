@@ -1,0 +1,5 @@
+Package {
+    name: "bloodweave"
+    src: "."
+    entry: "bloodweave.main"
+}

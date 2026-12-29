@@ -1,0 +1,81 @@
+namespace bloodweave
+
+@derive(std.Json)
+pub struct Input {
+    pub logits: Vec<Vec<f64>>
+    pub comparability: Vec<Vec<f64>>
+}
+
+/// Weighted least squares on the complete graph, anchoring the last node before centering.
+pub fn reduce(input: Input) -> Option<Vec<f64>> {
+    let n = input.logits.len()
+    if input.comparability.len() != n { return .None }
+    for i in 0..n {
+        if input.logits[i].len() != n || input.comparability[i].len() != n { return .None }
+    }
+    let a: Vec<f64> = Vec.filled(n * n, 0.0)
+    let b: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let l = input.logits[i][j]
+            let c = input.comparability[i][j]
+            if !l.is_finite() || !c.is_finite() || c < 0.0 || c > 1.0 { return .None }
+            let w = std.num.max(0.03, c * c)
+            a[i * n + i] += w
+            a[j * n + j] += w
+            a[i * n + j] -= w
+            a[j * n + i] -= w
+            b[i] += w * l
+            b[j] -= w * l
+        }
+    }
+    if n == 0 { return .Some(b) }
+    let k = n - 1
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let f = a[j * n + i] / a[i * n + i]
+            for t in (i + 1)..k {
+                a[j * n + t] -= f * a[i * n + t]
+            }
+            b[j] -= f * b[i]
+        }
+    }
+    let s: Vec<f64> = Vec.filled(n, 0.0)
+    let i = k
+    while i > 0 {
+        i -= 1
+        let v = b[i]
+        for j in (i + 1)..k { v -= a[i * n + j] * s[j] }
+        s[i] = v / a[i * n + i]
+    }
+    let mean: f64 = 0.0
+    for i in 0..n { mean += s[i] }
+    mean /= n.to_f64()
+    for i in 0..n {
+        s[i] -= mean
+        if !s[i].is_finite() { return .None }
+    }
+    .Some(s)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("failed to read stdin") 
+                return 1 }
+        }
+        let input = try { std.json.decode_bytes<Input>(bytes.view_of())? } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON input")
+                return 1 }
+        }
+        let .Some(scores) = reduce(input) else {
+            std.sys.Stdio.eprintln("invalid matrices")
+            return 1
+        }
+        let output = std.json.encode(scores)
+        try { std.sys.Stdio.write_out(output)? } catch {
+            std.sys.IoError { .. } => { return 1 }
+        }
+        0
+    }
+}
