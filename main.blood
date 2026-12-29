@@ -61,12 +61,16 @@ pub fn reduce(input: Input) -> Option<Vec<f64>> {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("failed to read stdin") 
-                return 1 }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to read stdin")
+                return 1
+            }
         }
         let input = try { std.json.decode_bytes<Input>(bytes.view_of())? } catch {
-            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON input")
-                return 1 }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("invalid JSON input")
+                return 1
+            }
         }
         let .Some(scores) = reduce(input) else {
             std.sys.Stdio.eprintln("invalid matrices")
