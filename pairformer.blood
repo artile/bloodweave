@@ -31,13 +31,22 @@ pub fn triangle(w: Map<str, Vec<f32>>, prefix: str, z: Vec<f32>, n: u64, d: u64,
             for head in 0..h {
                 let suma: f32 = 0.0
                 let sumb: f32 = 0.0
-                // Scores are bounded by four, so exponentiation is stable.
+                let maxa: f32 = -1000000000.0
+                let maxb: f32 = -1000000000.0
                 for k in 0..n {
                     if fixed != k {
                         let ai = if kind == "in" { k * n + fixed } else { fixed * n + k }
                         let bi = if kind == "out" { fixed * n + k } else { k * n + fixed }
-                        let av = std.f32.exp(4.0 * std.f32.tanh(sa[ai * h + head] / 4.0))
-                        let bv = std.f32.exp(4.0 * std.f32.tanh(sb[bi * h + head] / 4.0))
+                        maxa = std.f32.max(maxa, 4.0 * std.f32.tanh(sa[ai * h + head] / 4.0))
+                        maxb = std.f32.max(maxb, 4.0 * std.f32.tanh(sb[bi * h + head] / 4.0))
+                    }
+                }
+                for k in 0..n {
+                    if fixed != k {
+                        let ai = if kind == "in" { k * n + fixed } else { fixed * n + k }
+                        let bi = if kind == "out" { fixed * n + k } else { k * n + fixed }
+                        let av = std.f32.exp(std.f32.max(4.0 * std.f32.tanh(sa[ai * h + head] / 4.0) - maxa, -80.0))
+                        let bv = std.f32.exp(std.f32.max(4.0 * std.f32.tanh(sb[bi * h + head] / 4.0) - maxb, -80.0))
                         wa[ai * h + head] = av
                         wb[bi * h + head] = bv
                         suma += av
@@ -85,17 +94,18 @@ pub fn triangle(w: Map<str, Vec<f32>>, prefix: str, z: Vec<f32>, n: u64, d: u64,
                     }
                 }
                 for t in 0..dh {
-                    tri[edge * d + head * dh + t] /= (n - 2).to_f32()
+                    tri[edge * d + head * dh + t] *= 1.0 / (n - 2).to_f32()
                 }
             }
         }
     }
     let out = linear(w, "$prefix.proj_out", tri, d)
+    for p in 0..out.len() { out[p] *= sigmoid(go[p]) }
     if selective {
         let selected = linear(w, "$prefix.proj_sel_out", sel, d + h)
-        for p in 0..out.len() { out[p] += selected[p] }
+        for p in 0..out.len() { out[p] += selected[p] * sigmoid(go[p]) }
     }
-    for p in 0..out.len() { out[p] = z[p] + out[p] * sigmoid(go[p]) }
+    for p in 0..out.len() { out[p] += z[p] }
     out
 }
 
@@ -189,4 +199,216 @@ pub fn pairformer(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, side
         for i in 0..z.len() { z[i] += down[i] }
     }
     norm(w, "pairformer.norm_final", z, d)
+}
+
+test "triangle small room" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    let z: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let result = triangle(w, "evo_feedback.tri", z, 2, 1, "path", false)
+    assert(result == z)
+    let singleton: Vec<f32> = [2.0, -3.0, 4.0, 5.0]
+    assert triangle(w, "t", singleton, 1, 4, "out", true) == singleton
+    let empty: Vec<f32> = []
+    assert triangle(w, "t", empty, 0, 4, "in", true).is_empty()
+}
+
+test "triangle nonselective and witness diagonal support" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("t.norm_in.weight", [1.0])
+    w.insert("t.norm_in.bias", [0.0])
+    w.insert("t.proj_a.weight", [0.0])
+    w.insert("t.proj_a.bias", [2.0])
+    w.insert("t.proj_b.weight", [0.0])
+    w.insert("t.proj_b.bias", [4.0])
+    w.insert("t.gate_a.weight", [0.0])
+    w.insert("t.gate_b.weight", [0.0])
+    w.insert("t.gate_out.weight", [0.0])
+    w.insert("t.proj_out.weight", [1.0])
+    w.insert("t.witness_score_a.weight", [0.0])
+    w.insert("t.witness_score_b.weight", [0.0])
+    w.insert("t.proj_sel_out.weight", [1.0, 0.0])
+    let z: Vec<f32> = Vec.filled(9, 0.0)
+    for kind in ["path", "in", "out"] {
+        let a = triangle(w, "t", z, 3, 1, kind, false)
+        let b = triangle(w, "t", z, 3, 1, kind, true)
+        for i in 0..3 {
+            for j in 0..3 {
+                let v: f32 = if i == j { 2.0 } else { 1.0 }
+                assert std.f32.abs(a[i * 3 + j] - v) < 0.00001
+                assert std.f32.abs(b[i * 3 + j] - v - 1.0) < 0.00001
+            }
+        }
+        let five = triangle(w, "t", Vec.filled(25, 0.0), 5, 1, kind, false)
+        for i in 0..5 {
+            for j in 0..5 {
+                // Four diagonal witnesses versus three off-diagonal witnesses.
+                let expected: f32 = if i == j { (8.0 * (1.0 / 3.0)) * 0.5 } else { 1.0 }
+                assert std.f32.abs(five[i * 5 + j] - expected) < 0.00001
+            }
+        }
+    }
+}
+
+test "attention row and column average the correct axis" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("a.norm.weight", Vec.filled(128, 1.0))
+    w.insert("a.norm.bias", Vec.filled(128, 0.0))
+    let qkv: Vec<f32> = Vec.filled(384 * 128, 0.0)
+    let identity: Vec<f32> = Vec.filled(128 * 128, 0.0)
+    for i in 0..128 { qkv[(256 + i) * 128 + i] = 1.0; identity[i * 128 + i] = 1.0 }
+    w.insert("a.qkv.weight", qkv)
+    w.insert("a.out_proj.weight", identity)
+    w.insert("a.gate.weight", Vec.filled(128 * 128, 0.0))
+    let z: Vec<f32> = Vec.filled(4 * 128, 0.0)
+    z[0] = 1.0
+    z[128 + 1] = 1.0
+    z[256 + 2] = 1.0
+    z[384 + 3] = 1.0
+    let x = norm(w, "a.norm", z, 128)
+    let row = pairformer_attention(w, "a", z, 2, false)
+    let col = pairformer_attention(w, "a", z, 2, true)
+    for i in 0..2 {
+        for j in 0..2 {
+            for c in 0..128 {
+                let p = (i * 2 + j) * 128 + c
+                let er = z[p] + 0.25 * (x[(i * 2) * 128 + c] + x[(i * 2 + 1) * 128 + c])
+                let ec = z[p] + 0.25 * (x[j * 128 + c] + x[(2 + j) * 128 + c])
+                assert std.f32.abs(row[p] - er) < 0.00001
+                assert std.f32.abs(col[p] - ec) < 0.00001
+            }
+        }
+    }
+}
+
+priv fn test_norm(mut w: Map<str, Vec<f32>>, prefix: str, width: u64) {
+    w.insert("$prefix.weight", Vec.filled(width, 1.0))
+    w.insert("$prefix.bias", Vec.filled(width, 0.0))
+}
+priv fn test_linear(mut w: Map<str, Vec<f32>>, prefix: str, input: u64, output: u64) {
+    w.insert("$prefix.weight", Vec.filled(input * output, 0.0))
+}
+test "pairformer composes embeddings residuals and final norm" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    test_norm(mut w, "pairformer.norm_item", 4096)
+    test_norm(mut w, "pairformer.norm_hdr", 4096)
+    test_norm(mut w, "pairformer.norm_final", 128)
+    for name in ["proj_i", "proj_j", "bilin_a", "bilin_b", "film_scale", "film_shift"] {
+        test_linear(mut w, "pairformer.$name", 4096, 128)
+    }
+    for name in ["proj_i", "proj_j", "bilin_a", "bilin_b", "film_scale", "film_shift"] {
+        let matrix: Vec<f32> = Vec.filled(4096 * 128, 0.0)
+        matrix[0] = if name == "proj_i" { 0.5 } else if name == "proj_j" { 0.25 } else if name == "bilin_a" { 0.7 } else if name == "bilin_b" { 0.3 } else if name == "film_scale" { 0.2 } else { 0.1 }
+        w.insert("pairformer.$name.weight", matrix)
+    }
+    let mode: Vec<f32> = Vec.filled(256, 0.0)
+    let side: Vec<f32> = Vec.filled(512, 0.0)
+    let hint: Vec<f32> = Vec.filled(512, 0.0)
+    let diag: Vec<f32> = Vec.filled(128, 0.0)
+    let extra: Vec<f32> = Vec.filled(128, 0.0)
+    for c in 0..128 {
+        mode[128 + c] = c.to_f32() * 0.01
+        side[3 * 128 + c] = c.to_f32() * 0.02
+        hint[c] = c.to_f32() * 0.03
+        diag[c] = c.to_f32() * 0.04
+        extra[c] = c.to_f32() * 0.05
+    }
+    w.insert("pairformer.mode_embed.weight", mode)
+    w.insert("pairformer.side_pair_embed.weight", side)
+    w.insert("pairformer.hint_embed.weight", hint)
+    w.insert("pairformer.diag_embed", diag)
+    for layer in 0..3 {
+        let p = "pairformer.layers.$layer"
+        for axis in ["row_attn", "col_attn"] {
+            let q = "$p.$axis"
+            test_norm(mut w, "$q.norm", 128)
+            test_linear(mut w, "$q.qkv", 128, 384)
+            test_linear(mut w, "$q.gate", 128, 128)
+            test_linear(mut w, "$q.out_proj", 128, 128)
+        }
+        test_norm(mut w, "$p.ffn_norm", 128)
+        test_linear(mut w, "$p.ffn_up", 128, 256)
+        test_linear(mut w, "$p.ffn_down", 256, 128)
+        let up_bias: Vec<f32> = Vec.filled(256, 0.0)
+        up_bias[0] = 0.5
+        w.insert("$p.ffn_up.bias", up_bias)
+        let down_weight: Vec<f32> = Vec.filled(128 * 256, 0.0)
+        down_weight[0] = 1.0
+        w.insert("$p.ffn_down.weight", down_weight)
+        let bias: Vec<f32> = Vec.filled(128, 0.0)
+        bias[0] = 0.25
+        w.insert("$p.ffn_down.bias", bias)
+    }
+    let expected: Vec<f32> = Vec.filled(128, 0.0)
+    for c in 0..128 { expected[c] = c.to_f32() * 0.15 }
+    let input: Vec<f32> = Vec.filled(4096, 0.0)
+    input[0] = 1.0
+    let normalized = norm(w, "pairformer.norm_item", input, 4096)
+    let q = normalized[0]
+    expected[0] += 0.75 * q + (0.7 * q) * (0.3 * q) * (1.0 + 0.2 * q) + 0.1 * q
+    expected[0] += 0.75 + 3.0 * gelu(0.5)
+    let expected = norm(w, "pairformer.norm_final", expected, 128)
+    let actual = pairformer(w, input, input, [1], 1, extra)
+    for c in 0..128 { assert std.f32.abs(actual[c] - expected[c]) < 0.00001 }
+}
+
+// Independent deterministic scalar reference, including nonuniform witness scores.
+test "triangle matches scalar reference on asymmetric inputs" {
+ let w: Map<str, Vec<f32>> = Map.new()
+ w.insert("t.norm_in.weight", [0.800000000, 1.10000000, 0.700000000, 1.30000000])
+ w.insert("t.norm_in.bias", [0.100000000, -0.200000000, 0.300000000, -0.100000000])
+ w.insert("t.proj_a.weight", [0.209138408, -0.174064574, -0.0642655646, 0.227552397, -0.125124856, -0.123411771, 0.227839692, -0.0662177628, -0.172727067, 0.209977408, -0.00203580114, -0.208283023, 0.175388444, 0.0623083313, -0.227247274, 0.126828137])
+ w.insert("t.proj_a.bias", [-0.0790678989, -0.188098574, -0.124192288, 0.0538958152])
+ w.insert("t.proj_b.weight", [0.0324576019, -0.0642655646, 0.0947872516, -0.123411771, 0.149566203, -0.172727067, 0.192430797, -0.208283023, 0.219966464, -0.227247274, 0.229979728, -0.228109136, 0.221672939, -0.210799956, 0.195707811, -0.176698572])
+ w.insert("t.proj_b.bias", [-0.124192288, 0.182432354, -0.0276450064, -0.159423591])
+ w.insert("t.gate_a.weight", [-0.174064574, 0.227552397, -0.123411771, -0.0662177628, 0.209977408, -0.208283023, 0.0623083313, 0.126828137, -0.228109136, 0.171376027, 0.00407144277, -0.176698572, 0.226924346, -0.119956730, -0.0701064429, 0.211605989])
+ w.insert("t.gate_a.bias", [0.182432354, -0.173114750, 0.160332252, -0.144340703])
+ w.insert("t.gate_b.weight", [-0.220552583, -0.125124856, 0.149566203, 0.209977408, -0.0304409025, -0.227247274, -0.0984820140, 0.171376027, 0.195707811, -0.0603462164, -0.229943690, -0.0701064429, 0.190170596, 0.177994857, -0.0891897761, -0.228594390])
+ w.insert("t.gate_b.bias", [-0.0276450064, 0.160332252, -0.181955301, 0.0775355917])
+ w.insert("t.gate_out.weight", [-0.0642655646, -0.123411771, -0.172727067, -0.208283023, -0.227247274, -0.228109136, -0.210799956, -0.176698572, -0.128521481, -0.0701064429, -0.00610676543, 0.0583793734, 0.118215045, 0.168633774, 0.205619233, 0.226225181])
+ w.insert("t.gate_out.bias", [-0.159423591, -0.144340703, 0.0775355917, 0.188328534])
+ w.insert("t.proj_out.weight", [0.151106918, 0.227839692, 0.192430797, 0.0623083313, -0.0984820140, -0.210799956, -0.219363110, -0.119956730, 0.0384918111, 0.177994857, 0.229889636, 0.168633774, 0.0243771277, -0.131877831, -0.223223115, -0.204698989])
+ w.insert("t.proj_out.bias", [0.160332252, 0.125460175, 0.0805940114, 0.0293077755])
+ w.insert("t.witness_score_a.weight", [0.227552397, -0.0662177628, -0.208283023, 0.126828137, 0.171376027, -0.176698572, -0.119956730, 0.211605989, 0.0583793734, -0.228594390, 0.00814160963, 0.226225181, -0.0739731527, -0.204698989, 0.133540572, 0.165838673])
+ w.insert("t.witness_score_a.bias", [0.0259800715, -0.104068559, -0.182895115, -0.171701519])
+ w.insert("t.witness_score_b.weight", [0.0947872516, -0.172727067, 0.219966464, -0.228109136, 0.195707811, -0.128521481, 0.0384918111, 0.0583793734, -0.144874239, 0.205619233, -0.229817572, 0.213168256, -0.158630526, 0.0758978899, 0.0203247978, -0.112934967])
+ w.insert("t.witness_score_b.bias", [-0.181955301, 0.0805940114, 0.158502438, -0.126718232])
+ w.insert("t.proj_sel_out.weight", [-0.125124856, 0.209977408, -0.227247274, 0.171376027, -0.0603462164, -0.0701064429, 0.177994857, -0.228594390, 0.205619233, -0.116464097, -0.0101758160, 0.133540572, -0.213924369, 0.225455122, -0.164421579, 0.0504678094, 0.0797293748, -0.184265106, 0.229493834, -0.200858378, 0.107575259, 0.0203317039, -0.141694767, 0.217452386, -0.223221444, 0.157145132, -0.0404905677, -0.0891961668, 0.190174496, -0.229943843, 0.195704168, -0.0984757485])
+ w.insert("t.proj_sel_out.bias", [0.125460175, -0.0555063737, -0.0243131010, 0.0998111779])
+ let z: Vec<f32> = [1.00000000, 1.79419966, 2.16853949, 1.92325141, 1.16849200, 0.268380544, -0.344326383, -0.388475743, 0.122568091, 0.888168035, 1.47412007, 1.53447787, 0.988436721, 0.0621206368, -0.826031435, -1.27787490, -1.11781555, -0.481640317, 0.253342012, 0.661238319, 0.485248289, -0.230865723, -1.16452702, -1.87823374, -2.04206875, -1.60143346, -0.804524727, -0.0755554023, 0.201664615, -0.120513878, -0.878252870, -1.67972302, -2.10486820, -1.91962766, -1.19543551, -0.273091933, 0.410584102, 0.544978198, 0.103528338, -0.643244621, -1.26615864, -1.39669099, -0.915413375, -0.0134982484, 0.904058422, 1.42418302, 1.33558823, 0.735805605, -0.0191546365, -0.496853049, -0.409390491, 0.239326557, 1.15508533, 1.90287260, 2.12819645, 1.73743172, 0.945279810, 0.165157915, -0.201616769, 0.0295961349, 0.732685629, 1.53516197, 2.00816765, 1.88528542]
+ let pathno = triangle(w, "t", z, 4, 4, "path", false)
+ let expected_pathno: Vec<f32> = [1.06700546, 1.85076156, 2.21491026, 1.93999619, 1.24976476, 0.328117027, -0.309908584, -0.370812596, 0.185254506, 0.946661992, 1.51959529, 1.55291159, 1.06936517, 0.122380179, -0.791628127, -1.26181250, -1.05421886, -0.425491844, 0.301862881, 0.677673883, 0.564584726, -0.167247277, -1.13481238, -1.85631959, -1.97931019, -1.54553217, -0.754914609, -0.0606557279, 0.283294799, -0.0590776856, -0.846225821, -1.66056017, -2.04000918, -1.86421943, -1.14821658, -0.252800241, 0.491706971, 0.606313597, 0.136101497, -0.624521380, -1.19917328, -1.34486196, -0.862484277, -0.000561503585, 0.980591566, 1.48370195, 1.37330856, 0.752686714, 0.0493854213, -0.441079070, -0.363925990, 0.256066818, 1.21512569, 1.96920710, 2.16325293, 1.76191425, 1.02692576, 0.222031467, -0.163266937, 0.0443718427, 0.791767028, 1.59917209, 2.04663134, 1.90951231]
+ for i in 0..64 { assert std.f32.abs(pathno[i] - expected_pathno[i]) < 0.00003 }
+ let pathyes = triangle(w, "t", z, 4, 4, "path", true)
+ let expected_pathyes: Vec<f32> = [1.11746826, 1.82417603, 2.20307462, 1.99987286, 1.30600169, 0.302099753, -0.313249627, -0.322251857, 0.248752940, 0.920297681, 1.48596738, 1.61874683, 1.11895282, 0.0904435190, -0.787269734, -1.20939185, -0.998653538, -0.450645598, 0.277823630, 0.740323494, 0.631023591, -0.185074000, -1.14767590, -1.81508509, -1.93354677, -1.58265872, -0.761454011, 0.0143177328, 0.342748655, -0.0831198622, -0.851631138, -1.61463443, -1.97436379, -1.87972237, -1.19116960, -0.198282626, 0.561765350, 0.603557309, 0.116673742, -0.597742053, -1.15079175, -1.37511686, -0.874596035, 0.0665799401, 1.04346253, 1.46476377, 1.35826616, 0.798174681, 0.106726296, -0.468423892, -0.383088934, 0.318534115, 1.26533231, 1.94995183, 2.15263043, 1.81096333, 1.09573425, 0.193435329, -0.179189437, 0.100031249, 0.847193195, 1.58015249, 2.02427547, 1.96261332]
+ for i in 0..64 { assert std.f32.abs(pathyes[i] - expected_pathyes[i]) < 0.00003 }
+ let outno = triangle(w, "t", z, 4, 4, "out", false)
+ let expected_outno: Vec<f32> = [1.06255385, 1.85459492, 2.21193778, 1.94104915, 1.25049094, 0.326290635, -0.307044310, -0.374838673, 0.182919629, 0.948994164, 1.51732394, 1.55440088, 1.07068755, 0.122085645, -0.792211483, -1.26027057, -1.05475444, -0.425614081, 0.302963879, 0.675629760, 0.570885802, -0.175324871, -1.12500639, -1.86832597, -1.98000142, -1.54473117, -0.755851527, -0.0598490864, 0.283735274, -0.0600090520, -0.844854958, -1.66245329, -2.03777532, -1.86939028, -1.13878186, -0.264798118, 0.499417901, 0.597878360, 0.145377958, -0.634987409, -1.20170036, -1.34361435, -0.861778512, -0.00365606585, 0.981721572, 1.48243257, 1.37476821, 0.751116264, 0.0493475625, -0.441060675, -0.363919167, 0.256029221, 1.22332964, 1.96042437, 2.17291560, 1.75339625, 1.02690188, 0.221484729, -0.162163601, 0.0426733029, 0.793062683, 1.59678708, 2.05052375, 1.90479615]
+ for i in 0..64 { assert std.f32.abs(outno[i] - expected_outno[i]) < 0.00003 }
+ let outyes = triangle(w, "t", z, 4, 4, "out", true)
+ let expected_outyes: Vec<f32> = [1.11525478, 1.82249085, 2.19853115, 2.00838375, 1.30648451, 0.292667313, -0.308494723, -0.318460260, 0.217864045, 0.910672127, 1.52854799, 1.62564203, 1.11514410, 0.0887087792, -0.783115777, -1.20744717, -0.988062031, -0.471930592, 0.268267013, 0.768878946, 0.648027918, -0.209375945, -1.14350447, -1.80843352, -1.89480818, -1.57379675, -0.824278216, 0.0185659700, 0.354310685, -0.0676888663, -0.863208107, -1.63079387, -1.99752249, -1.88380305, -1.14356431, -0.220532800, 0.554793367, 0.564684844, 0.145136473, -0.580346031, -1.13433195, -1.37239614, -0.902778130, 0.0681752465, 1.05966962, 1.45824250, 1.34586763, 0.805854031, 0.123918325, -0.460041287, -0.408054333, 0.313556330, 1.29716353, 1.93130600, 2.13455378, 1.82124824, 1.11749691, 0.218044951, -0.204128429, 0.0764989450, 0.846560611, 1.57876713, 2.03061948, 1.95603210]
+ for i in 0..64 { assert std.f32.abs(outyes[i] - expected_outyes[i]) < 0.00003 }
+ let inno = triangle(w, "t", z, 4, 4, "in", false)
+ let expected_inno: Vec<f32> = [1.06506679, 1.85137282, 2.21612162, 1.93677260, 1.24737972, 0.330236432, -0.311866202, -0.369008431, 0.182201865, 0.949784006, 1.51644856, 1.55511814, 1.06920978, 0.123651325, -0.793898165, -1.25840468, -1.05268276, -0.425889380, 0.300545353, 0.680843380, 0.568808553, -0.173192838, -1.12724132, -1.86589985, -1.97840100, -1.54556245, -0.756213993, -0.0580094429, 0.283099875, -0.0605338688, -0.843333014, -1.66509619, -2.04330700, -1.86248488, -1.14751940, -0.256529443, 0.492513512, 0.605628349, 0.136700406, -0.625047003, -1.20612680, -1.33791633, -0.869224103, 0.00368137963, 0.978331505, 1.48706891, 1.36869926, 0.758375072, 0.0502183371, -0.440647270, -0.366036453, 0.259810233, 1.22476999, 1.95832030, 2.17590472, 1.74999250, 1.02733629, 0.222351170, -0.164282303, 0.0461397447, 0.796783450, 1.59213921, 2.05641819, 1.89900207]
+ for i in 0..64 { assert std.f32.abs(inno[i] - expected_inno[i]) < 0.00003 }
+ let inyes = triangle(w, "t", z, 4, 4, "in", true)
+ let expected_inyes: Vec<f32> = [1.11450336, 1.82700974, 2.20508992, 1.99360627, 1.31378977, 0.286693246, -0.320358606, -0.300145420, 0.227798356, 0.929041789, 1.50728529, 1.60793449, 1.13882393, 0.0963189383, -0.807808830, -1.20651863, -0.996962638, -0.426695072, 0.269406667, 0.712737757, 0.631039350, -0.196776373, -1.13527399, -1.81969198, -1.94443314, -1.57025738, -0.748450831, -0.00296615933, 0.359676023, -0.0880080986, -0.862524367, -1.61219842, -2.00109400, -1.89301402, -1.15069027, -0.190991166, 0.585764106, 0.583179626, 0.101613925, -0.573485740, -1.15889528, -1.36813947, -0.879620454, 0.0703843045, 1.04412888, 1.48253983, 1.34735652, 0.788977446, 0.102890057, -0.466865922, -0.379343934, 0.319458847, 1.25809236, 1.95035003, 2.18398770, 1.78054949, 1.10502595, 0.186812839, -0.186921531, 0.111160906, 0.841124143, 1.57115500, 2.05027924, 1.95092314]
+ for i in 0..64 { assert std.f32.abs(inyes[i] - expected_inyes[i]) < 0.00003 }
+}
+
+test "triangle gates each projection before addition" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("t.norm_in.weight", [1.0])
+    w.insert("t.norm_in.bias", [0.0])
+    for name in ["proj_a", "proj_b", "gate_a", "gate_b", "gate_out", "proj_out", "witness_score_a", "witness_score_b"] {
+        w.insert("t.$name.weight", [0.0])
+    }
+    w.insert("t.gate_out.bias", [1.0])
+    w.insert("t.proj_out.bias", [100000000.0])
+    w.insert("t.proj_sel_out.weight", [0.0, 0.0])
+    w.insert("t.proj_sel_out.bias", [-99999992.0])
+    let result = triangle(w, "t", Vec.filled(9, 0.0), 3, 1, "path", true)
+    let gate = sigmoid(1.0)
+    let regular: f32 = 100000000.0 * gate
+    let selected: f32 = -99999992.0 * gate
+    for i in 0..9 { assert result[i] == regular + selected }
 }
