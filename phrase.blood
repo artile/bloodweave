@@ -213,6 +213,8 @@ test "empty room" {
 
 test "alignment respects valid bins and normalizes directions" {
     let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("phrase_scorer.cmp_mlp.0.weight", Vec.filled(256, 1.0))
+    w.insert("phrase_scorer.cmp_mlp.0.bias", Vec.filled(256, 0.0))
     w.insert("phrase_scorer.cmp_mlp.1.weight", Vec.filled(96 * 256, 0.0))
     w.insert("phrase_scorer.cmp_mlp.4.weight", Vec.filled(64 * 96, 0.0))
     let topics: Vec<f32> = Vec.filled(2 * 2 * 128, 0.0)
@@ -234,6 +236,46 @@ test "alignment respects valid bins and normalizes directions" {
     assert forward[128] > 0.7310 && forward[128] < 0.7312
     assert reverse[128] > 0.9999 && reverse[128] < 1.0001
     assert reverse[129] > 0.9999 && reverse[129] < 1.0001
+}
+
+test "attention weighted values reach comparison network" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    w.insert("phrase_scorer.cmp_mlp.0.weight", Vec.filled(256, 1.0))
+    w.insert("phrase_scorer.cmp_mlp.0.bias", Vec.filled(256, 0.0))
+    let first: Vec<f32> = Vec.filled(96 * 256, 0.0)
+    first[64] = 0.1
+    w.insert("phrase_scorer.cmp_mlp.1.weight", first)
+    let second: Vec<f32> = Vec.filled(64 * 96, 0.0)
+    second[0] = 0.1
+    w.insert("phrase_scorer.cmp_mlp.4.weight", second)
+    let topic: Vec<f32> = Vec.filled(4 * 128, 0.0)
+    for h in 0..4 {
+        topic[h * 32] = 1.0
+        topic[256 + h * 32] = 1.0
+        topic[384 + h * 32 + 1] = 1.0
+    }
+    let value: Vec<f32> = Vec.filled(4 * 64, 0.0)
+    value[0] = 1.0
+    value[128] = 2.0
+    value[192] = 4.0
+    let bins = PhraseBins {
+        n: 2
+        k: 2
+        counts: [1.0, 0.0, 1.0, 1.0]
+        topic: topic
+        value: value
+    }
+    let result = phrase_direction(w, bins, 0, 1, 1.0, 1.0)
+    let e = std.f32.exp(1.0)
+    let c = (2.0 * e + 4.0) / (e + 1.0)
+    let mean = (2.0 + c) / 256.0
+    let sumsq = 1.0 + c * c + (1.0 - c) * (1.0 - c) + c * c
+    let variance = sumsq / 256.0 - mean * mean
+    let normalized = (c - mean) / std.f32.sqrt(variance + 0.00001)
+    let expected = gelu(0.1 * gelu(0.1 * normalized))
+    assert (result[0] - expected).abs() < 0.00001
+    assert (result[64] - expected).abs() < 0.00001
+    assert result[128] > 0.9999 && result[128] < 1.0001
 }
 
 test "pooling excludes pool except for singleton and compresses long items" {
