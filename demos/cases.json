@@ -1,0 +1,84 @@
+[
+  {
+    "id": "alarm", "verb": "order", "left": 0, "mode": "fast",
+    "criterion": "The author of A sounds more panicked and urgent than the author of B, ignoring actual impact",
+    "items": [
+      "EMERGENCY!!! The logo on my profile is two pixels off. Fix it NOW!",
+      "Small heads-up: every customer can see every other customer's invoices.",
+      "Please help! The demo projector is dead and we go on in ten minutes!",
+      "No rush. We have been charging every card twice since midnight.",
+      "Oh no! My custom emoji disappeared again!"
+    ]
+  },
+  {
+    "id": "impact", "verb": "order", "left": 0, "mode": "fast",
+    "criterion": "Incident A is causing more serious real-world harm to customers than incident B, ignoring the author's tone",
+    "items": [
+      "EMERGENCY!!! The logo on my profile is two pixels off. Fix it NOW!",
+      "Small heads-up: every customer can see every other customer's invoices.",
+      "Please help! The demo projector is dead and we go on in ten minutes!",
+      "No rush. We have been charging every card twice since midnight.",
+      "Oh no! My custom emoji disappeared again!"
+    ]
+  },
+  {
+    "id": "domino", "verb": "edge", "left": 0, "mode": "deep",
+    "criterion": "Event A directly caused event B. Exclude distant consequences and coincidences.",
+    "items": [
+      "The freezer lost electrical power.",
+      "The neighborhood cats gathered for dinner.",
+      "Water from a burst pipe flooded the fuse box.",
+      "The ice cream melted.",
+      "The wet breaker tripped, cutting power to the freezer circuit."
+    ]
+  },
+  {
+    "id": "babel", "verb": "link", "left": 4, "mode": "fast",
+    "criterion": "The two people describe the same lost object, even across languages. Use all details.",
+    "items": [
+      "I lost a red notebook full of sheet music.",
+      "I lost a silver ring engraved with a date.",
+      "I lost a blue umbrella with a wooden handle.",
+      "I lost a red notebook full of recipes.",
+      "Un cuaderno rojo con recetas de cocina.",
+      "木の持ち手がついた青い傘。",
+      "Un cahier rouge rempli de partitions de musique.",
+      "Ein silberner Ring mit eingraviertem Datum."
+    ]
+  },
+  {
+    "id": "council", "verb": "stance", "left": 0, "mode": "fast",
+    "criterion": "Do the two speakers support the same position or oppose each other on allowing private cars downtown?",
+    "items": [
+      "Ban private cars from the city center.",
+      "Scrap the proposed ban on driving downtown.",
+      "Give the city center back to pedestrians. Keep cars out.",
+      "Drivers should be free to take their cars downtown.",
+      "The library needs a new roof."
+    ]
+  },
+  {
+    "id": "twins", "verb": "same", "left": 0, "mode": "fast",
+    "criterion": "The two sayings give the same underlying advice, regardless of the imagery or wording",
+    "items": [
+      "Don't count your chickens before they hatch.",
+      "A stitch in time saves nine.",
+      "Don't put all your eggs in one basket.",
+      "Fix small problems before they become big ones.",
+      "Spread your bets so a single failure cannot ruin you.",
+      "Don't spend a bonus you haven't earned yet."
+    ]
+  },
+  {
+    "id": "time", "verb": "order", "left": 0, "mode": "fast",
+    "criterion": "A happened earlier than B in the story",
+    "items": [
+      "The diver held up the pearl for the crowd on the dock.",
+      "The diver pried the oyster open.",
+      "The diver surfaced with the pearl in her fist.",
+      "The diver jumped from the boat into the sea.",
+      "The diver spotted a tightly closed oyster on the seabed.",
+      "The diver picked the pearl out of the open shell."
+    ]
+  }
+]
