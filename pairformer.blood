@@ -1,0 +1,192 @@
+namespace bloodweave
+
+/// Dense, diagonal-excluding triangle update with residual, in evaluation mode.
+pub fn triangle(w: Map<str, Vec<f32>>, prefix: str, z: Vec<f32>, n: u64, d: u64, kind: str, selective: bool) -> Vec<f32> {
+    if n <= 2 { return z.clone() }
+    let x = norm(w, "$prefix.norm_in", z, d)
+    let a = linear(w, "$prefix.proj_a", x, d)
+    let b = linear(w, "$prefix.proj_b", x, d)
+    let ga = linear(w, "$prefix.gate_a", x, d)
+    let gb = linear(w, "$prefix.gate_b", x, d)
+    let go = linear(w, "$prefix.gate_out", x, d)
+    for i in 0..n {
+        for j in 0..n {
+            for c in 0..d {
+                let p = (i * n + j) * d + c
+                if i == j { a[p] = 0.0; b[p] = 0.0 } else {
+                    a[p] *= sigmoid(ga[p])
+                    b[p] *= sigmoid(gb[p])
+                }
+            }
+        }
+    }
+    let h: u64 = if d % 4 == 0 { 4 } else { 1 }
+    let dh = d / h
+    let wa: Vec<f32> = Vec.filled(n * n * h, 0.0)
+    let wb: Vec<f32> = Vec.filled(n * n * h, 0.0)
+    if selective {
+        let sa = linear(w, "$prefix.witness_score_a", x, d)
+        let sb = linear(w, "$prefix.witness_score_b", x, d)
+        for fixed in 0..n {
+            for head in 0..h {
+                let suma: f32 = 0.0
+                let sumb: f32 = 0.0
+                // Scores are bounded by four, so exponentiation is stable.
+                for k in 0..n {
+                    if fixed != k {
+                        let ai = if kind == "in" { k * n + fixed } else { fixed * n + k }
+                        let bi = if kind == "out" { fixed * n + k } else { k * n + fixed }
+                        let av = std.f32.exp(4.0 * std.f32.tanh(sa[ai * h + head] / 4.0))
+                        let bv = std.f32.exp(4.0 * std.f32.tanh(sb[bi * h + head] / 4.0))
+                        wa[ai * h + head] = av
+                        wb[bi * h + head] = bv
+                        suma += av
+                        sumb += bv
+                    }
+                }
+                for k in 0..n {
+                    let ai = if kind == "in" { k * n + fixed } else { fixed * n + k }
+                    let bi = if kind == "out" { fixed * n + k } else { k * n + fixed }
+                    wa[ai * h + head] /= suma
+                    wb[bi * h + head] /= sumb
+                }
+            }
+        }
+    }
+    let tri: Vec<f32> = Vec.filled(n * n * d, 0.0)
+    let sel: Vec<f32> = Vec.filled(n * n * (d + h), 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let edge = i * n + j
+            for head in 0..h {
+                let denom: f32 = 0.0
+                for k in 0..n {
+                    let ai = if kind == "in" { k * n + i } else { i * n + k }
+                    let bi = if kind == "out" { j * n + k } else { k * n + j }
+                    let sw: f32 = if selective { wa[ai * h + head] * wb[bi * h + head] } else { 0.0 }
+                    denom += sw
+                    for t in 0..dh {
+                        let c = head * dh + t
+                        let product = a[ai * d + c] * b[bi * d + c]
+                        tri[edge * d + c] += product
+                        if selective {
+                            sel[edge * (d + h) + c] += (a[ai * d + c] * wa[ai * h + head]) * (b[bi * d + c] * wb[bi * h + head])
+                        }
+                    }
+                }
+                if selective {
+                    for t in 0..dh {
+                        sel[edge * (d + h) + head * dh + t] /= std.f32.max(denom, 1e-30)
+                    }
+                    if denom > 1e-25 {
+                        let support = (n - 1).to_f32()
+                        let effective = if i == j { support } else { support * support / (n - 2).to_f32() }
+                        sel[edge * (d + h) + d + head] = std.f32.clamp(std.f32.ln(std.f32.max(denom * effective, 1e-30)), -6.0, 6.0)
+                    }
+                }
+                for t in 0..dh {
+                    tri[edge * d + head * dh + t] /= (n - 2).to_f32()
+                }
+            }
+        }
+    }
+    let out = linear(w, "$prefix.proj_out", tri, d)
+    if selective {
+        let selected = linear(w, "$prefix.proj_sel_out", sel, d + h)
+        for p in 0..out.len() { out[p] += selected[p] }
+    }
+    for p in 0..out.len() { out[p] = z[p] + out[p] * sigmoid(go[p]) }
+    out
+}
+
+// Axial attention, with qkv kept in the original pair ordering even for columns.
+priv fn pairformer_attention(w: Map<str, Vec<f32>>, prefix: str, z: Vec<f32>, n: u64, col: bool) -> Vec<f32> {
+    let d: u64 = 128
+    let heads: u64 = 4
+    let dh = d / heads
+    let x = norm(w, "$prefix.norm", z, d)
+    let qkv = linear(w, "$prefix.qkv", x, d)
+    let gate = linear(w, "$prefix.gate", x, d)
+    let context: Vec<f32> = Vec.filled(n * n * d, 0.0)
+    let scores: Vec<f32> = Vec.filled(n, 0.0)
+    for fixed in 0..n {
+        for q in 0..n {
+            let qe = if col { q * n + fixed } else { fixed * n + q }
+            for head in 0..heads {
+                let max_score = std.f32.NEG_INFINITY
+                for k in 0..n {
+                    let ke = if col { k * n + fixed } else { fixed * n + k }
+                    let v: f32 = 0.0
+                    for t in 0..dh {
+                        let c = head * dh + t
+                        v += qkv[qe * 3 * d + c] * qkv[ke * 3 * d + d + c]
+                    }
+                    v /= std.f32.sqrt(dh.to_f32())
+                    scores[k] = v
+                    max_score = std.f32.max(max_score, v)
+                }
+                let sum: f32 = 0.0
+                for k in 0..n { scores[k] = std.f32.exp(scores[k] - max_score); sum += scores[k] }
+                for k in 0..n {
+                    let ke = if col { k * n + fixed } else { fixed * n + k }
+                    let probability = scores[k] / sum
+                    for t in 0..dh {
+                        let c = head * dh + t
+                        context[qe * d + c] += probability * qkv[ke * 3 * d + 2 * d + c]
+                    }
+                }
+            }
+        }
+    }
+    let out = linear(w, "$prefix.out_proj", context, d)
+    for i in 0..out.len() { out[i] = z[i] + out[i] * sigmoid(gate[i]) }
+    out
+}
+
+/// Weave-8B v0.1 pairformer for one unpadded room in evaluation mode.
+pub fn pairformer(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, sides: Vec<u64>, mode: u64, extra: Vec<f32>) -> Vec<f32> {
+    let n = sides.len()
+    let d: u64 = 128
+    if n == 0 { return [] }
+    let hi = norm(w, "pairformer.norm_item", items, 4096)
+    let hh = norm(w, "pairformer.norm_hdr", header, 4096)
+    let pi = linear(w, "pairformer.proj_i", hi, 4096)
+    let pj = linear(w, "pairformer.proj_j", hi, 4096)
+    let a = linear(w, "pairformer.bilin_a", hi, 4096)
+    let b = linear(w, "pairformer.bilin_b", hi, 4096)
+    let scale = linear(w, "pairformer.film_scale", hh, 4096)
+    let shift = linear(w, "pairformer.film_shift", hh, 4096)
+    let modes = weight(w, "pairformer.mode_embed.weight")
+    let side = weight(w, "pairformer.side_pair_embed.weight")
+    let hint = weight(w, "pairformer.hint_embed.weight")
+    let diag = weight(w, "pairformer.diag_embed")
+    let z: Vec<f32> = Vec.filled(n * n * d, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            for c in 0..d {
+                let p = (i * n + j) * d + c
+                let inter = (a[i * d + c] * b[j * d + c]) * (1.0 + scale[c]) + shift[c]
+                z[p] = pi[i * d + c] + pj[j * d + c] + inter
+                z[p] += modes[mode * d + c]
+                z[p] += side[(sides[i] * 2 + sides[j]) * d + c]
+                z[p] += hint[c]
+                if i == j { z[p] += diag[c] }
+                z[p] += extra[p]
+            }
+        }
+    }
+    for layer in 0..3 {
+        let prefix = "pairformer.layers.$layer"
+        z = triangle(w, "$prefix.tri_path", z, n, d, "path", true)
+        z = triangle(w, "$prefix.tri_out", z, n, d, "out", true)
+        z = triangle(w, "$prefix.tri_in", z, n, d, "in", true)
+        z = pairformer_attention(w, "$prefix.row_attn", z, n, false)
+        z = pairformer_attention(w, "$prefix.col_attn", z, n, true)
+        let x = norm(w, "$prefix.ffn_norm", z, d)
+        let up = linear(w, "$prefix.ffn_up", x, d)
+        for i in 0..up.len() { up[i] = gelu(up[i]) }
+        let down = linear(w, "$prefix.ffn_down", up, 2 * d)
+        for i in 0..z.len() { z[i] += down[i] }
+    }
+    norm(w, "pairformer.norm_final", z, d)
+}
