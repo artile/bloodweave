@@ -1,0 +1,5 @@
+weave-ai @ git+https://github.com/keltokhy/weave.git@e7641e6f7e81b41a5805a0d3adcae4a212c9694b
+torch==2.7.1
+transformers==4.57.6
+peft==0.18.1
+coremltools>=8.3; sys_platform == "darwin"
