@@ -44,9 +44,18 @@ export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p build
 blood build -o build/bloodweave
 uv venv --python 3.12
-# GTX 1080 on Linux only: use the Pascal-compatible build.
+```
+
+On the GTX 1080 host install Pascal-compatible PyTorch first. Skip this
+command on macOS.
+
+```sh
 uv pip install 'torch==2.7.1+cu118' --index https://download.pytorch.org/whl/cu118
-# All devices, including macOS:
+```
+
+On both platforms:
+
+```sh
 uv pip install -r requirements.txt
 ```
 
