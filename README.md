@@ -5,6 +5,9 @@ Run [Weave-8B](https://github.com/keltokhy/weave) locally in
 and a plain-English rule. It can rank the list, match two sets, or estimate
 how each pair of texts relates.
 
+[Watch **Two pixels**](https://raw.githubusercontent.com/subtleGradient/bloodweave/main/film/bloodweave.mp4)
+· 32 seconds · [How the film was made in Blood](film/README.md)
+
 **Noncommercial use only.** Bloodweave is an independent port distributed
 under [CC BY-NC 4.0](#license-and-attribution). Model weights are downloaded
 separately.
