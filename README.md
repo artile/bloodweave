@@ -1,67 +1,85 @@
 # Bloodweave
 
-Rank a set of short texts under a plain-English rule. [Weave-8B](https://github.com/keltokhy/weave)
-reads the whole set in PyTorch. A native [Blood](https://github.com/anomalyco/blood)
-program turns its pairwise preferences into one score per item. The sample
-ranks three synthetic policy statements by hawkishness.
+Run [Weave-8B](https://github.com/keltokhy/weave) locally in
+[Blood](https://github.com/anomalyco/blood). Give Bloodweave a list of texts
+and a plain-English rule. It can rank the list, match two sets, or estimate
+how each pair of texts relates.
+
+**Try it without downloading weights:** open [demos/index.html](demos/index.html)
+in a browser from your checkout. The eight interactive experiments replay
+[recorded model runs](demos/runs.js). Start with **Panic vs. harm** to see
+which support ticket goes from first to last. [More demo ideas](DEMOS.md).
 
 ## Run
 
-With the environment, weights and binary set up as below:
+After [setup](#set-up), run from the repository root:
 
 ```sh
-.venv/bin/python rank.py policy.json --device cpu \
+build/bloodweave policy.json --device cpu \
   --criterion "A favors tighter monetary policy than B"
 ```
 
 `ranking` contains zero-based input indices, highest first: `[1, 2, 0]` means
 raise, hold, cut. The JSON also contains raw order logits, comparability,
-centered scores in input order and timings. Use `--mode deep` for graph
-recycling. Supply a JSON array of 2–200 nonempty strings. The CLI rejects
-truncation and caps the packed room at 2,048 tokens. Larger rooms can still
-exhaust memory, especially on the GPU.
+probabilities, centered scores in input order and timings. The default is
+`--verb order --mode fast --device cpu`. Use `--mode deep` for a second
+pass through layers 16–35 with feedback from the first pair graph.
+
+Input is one JSON array of 2–200 nonempty strings. The packed input must fit
+in 2,048 tokens, including a header of at most 512 tokens. Oversized inputs
+fail instead of being truncated. The byte-level tokenizer approximates some
+Unicode and whitespace boundaries and does not normalize text to NFC.
 
 | `--device` | Weave execution |
 | --- | --- |
-| `cpu` | CPU, memory-mapped BF16 backbone and FP32 relational heads |
-| `cuda` | NVIDIA GPU; FP32 projections streamed from host memory |
-| `mps` | Apple GPU; FP32 projections streamed through Metal |
-| `cpu+ane` | Apple CPU with layer 0's attention query projection delegated to Core ML (`CPU_AND_NE`) |
+| `cpu` | OpenBLAS on Linux or Accelerate on macOS |
+| `cuda` | NVIDIA GPU via the CUDA driver and cuBLAS |
+| `metal` (alias `mps`) | Apple GPU via a Metal compute kernel |
+| `cpu+ane` | Apple CPU with layer 0’s query projection delegated to Core ML |
 
-GPU runs gather the requested token embeddings on CPU and keep small layers
-and heads on the accelerator. Streaming trades transfer time for lower device
-memory. The Blood solve always runs on CPU. `cpu+ane` reports the preferred
-device from the compute plan; Instruments can show actual hardware execution.
-It compiles for the input shape each time.
+Blood maps the BF16 backbone, gathers embeddings, and runs attention,
+normalization, the relational heads and the graph solver on CPU. Native
+C and Objective-C bridges handle matrix projections. Both GPU paths stream
+BF16 weights one projection at a time, so the entire checkpoint need not
+fit in GPU memory. `cpu+ane` compiles one projection for the current input
+shape. Core ML chooses between CPU and Neural Engine for that projection.
 
 ## Set up
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
-Clang 16+ and `uv`. Run from the checkout:
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+and Clang 16+. Linux also needs the OpenBLAS library and CBLAS headers.
+On macOS, install the Xcode command-line tools for the Apple frameworks.
+Run from the checkout:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p build
-blood build -o build/bloodweave
-uv venv --python 3.12
+blood build --release -o build/bloodweave
+build/bloodweave --help
 ```
 
-On the GTX 1080 host install Pascal-compatible PyTorch first. Skip this
-command on macOS.
+For **CUDA only**, install an NVIDIA driver and make a compatible cuBLAS
+shared library available. On the Linux x86-64 GTX 1080 host we used the
+CUDA 11.8 redistributable. If cuBLAS is already on the library path, skip
+this download.
 
 ```sh
-uv pip install 'torch==2.7.1+cu118' --index https://download.pytorch.org/whl/cu118
-```
-
-On both platforms:
-
-```sh
-uv pip install -r requirements.txt
+(
+  set -e
+  mkdir -p .cuda
+  url=https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-x86_64
+  curl -fL --retry 3 "$url/libcublas-linux-x86_64-11.11.3.6-archive.tar.xz" -o .cuda/blas.tar.xz
+  echo '045e6455c9f8789b1c7ced19957c7904d23c221f4d1d75bb574a2c856aebae98  .cuda/blas.tar.xz' | sha256sum -c -
+  tar -xJf .cuda/blas.tar.xz --strip-components=2 -C .cuda --wildcards '*/lib/libcublas*.so*'
+)
+export LD_LIBRARY_PATH="$PWD/.cuda${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
 Download the [merged checkpoint](https://huggingface.co/eltokh7/weave-8b-v0.1)
 once (~15.3 GB). The manifest selects only the single backbone file, avoiding
-a second copy in shards. `--weights` accepts another checkpoint directory.
+a second copy in shards. `--weights DIR` points to another copy of this
+exact revision. Bloodweave checks the tensor layouts on load; verify all
+file contents with the manifest below.
 
 ```sh
 (
@@ -84,29 +102,38 @@ a second copy in shards. `--weights` accepts another checkpoint directory.
 
 ## Use the other verbs
 
-`load_model` returns the upstream Weave interface. It requires a local merged
-checkpoint. Use one call at a time and leave device placement to the loader.
-
-```python
-from runtime import load_model
-
-w = load_model(".weights", "cuda")
-r = w.same(["Acme Inc.", "Acme Incorporated", "Blue Ocean Ltd."],
-           "The same legal entity")
-print(r.matrix)
+```sh
+printf '%s\n' '["Acme Inc.","Blue Ocean Ltd.","Blue Ocean","Acme Incorporated"]' > build/names.json
+build/bloodweave build/names.json --verb same --criterion 'The same legal entity'
+build/bloodweave build/names.json --verb link --left 2 --criterion 'The same firm'
+build/bloodweave policy.json --verb stance --criterion 'A supports or opposes B on rates'
+printf '%s\n' '["The glass broke.","I dropped the glass."]' > build/events.json
+build/bloodweave build/events.json --verb edge --mode deep --criterion 'A directly caused B'
 ```
 
-See [smoke.py](smoke.py) for `same`, `link`, `order`, `edge` and `stance`.
-These methods use upstream decoding. `rank.py` uses the
-[FedLock](https://github.com/keltokhy/fedlock-weave/blob/af9d697683ab5f9468ca79cb4684d58ea3ececb3/src/fedlock_weave/tournament.py)
+Read `probabilities` by row. `same` is symmetric; `edge` is directional
+from row to column. `stance` stores three consecutive values per column:
+support, opposition, neither. `link --left N` matches the first N strings
+against the rest with one-to-one constraints. It returns a rectangular
+matrix and `unmatched` probabilities in input order. This implementation
+handles a single set without labeled example pairs.
+
+## How ranking works
+
+`order` uses the
+[FedLock](https://github.com/keltokhy/fedlock-weave/tree/af9d697683ab5f9468ca79cb4684d58ea3ececb3)
 weighting rule for **one complete room**. No speech windowing, repeated
 tournaments or historical index normalization is applied.
 
 For each `i < j`, Blood fits `score[i] - score[j]` to `logits[i][j]`,
 with weight `max(0.03, comparability[i][j]²)`. It solves the anchored graph
 Laplacian and subtracts the mean. Keeping logits avoids loss of precision
-near probability 0 or 1. As in [ILK](https://github.com/subtleGradient/ilk-lang),
-an independent numerical reference checks the native implementation.
+near probability 0 or 1. To run just the solver, supply both square matrices
+on stdin with no command-line arguments:
+
+```sh
+echo '{"logits":[[0,2],[-2,0]],"comparability":[[0,1],[1,0]]}' | build/bloodweave
+```
 
 ## Verify
 
@@ -114,23 +141,23 @@ an independent numerical reference checks the native implementation.
 blood check
 blood lint
 blood test --engine native
-.venv/bin/python -m unittest
-# Full model, explicit device:
-.venv/bin/python smoke.py cpu
-# Apple Silicon projection comparison against FP32:
-.venv/bin/python cake_ane.py --tokens 42
+# With the checkpoint, exercise all five verbs. Change cpu to select a device.
+BLOOD_NO_VERDICT_CACHE=1 BLOODWEAVE_TEST_DEVICE=cpu \
+  blood test --release --engine native --tag checkpoint --show-output
+
+# Recompute the ten runs in demos/cases.json and refresh the offline viewer.
+build/bloodweave --demos cpu > build/runs.js && cp build/runs.js demos/runs.js
 ```
 
-The fast tests include an independently constructed NumPy least-squares
-problem up to 200 items and a tiny local checkpoint. The full smoke test
-checks matrix shapes and probability invariants. Timings and hardware
-evidence are in [the experiment log](RESULTS.md).
+The checkpoint test compares fast and deep order scores with saved
+references, plus matrix shapes and probability invariants for all five verbs.
+See [the experiment log](RESULTS.md) for hardware measurements and limits.
 
 ## Attribution
 
 Weave-8B v0.1 code and checkpoint © 2026 Khaled Eltokhy,
 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
-The checkpoint builds on Qwen/Qwen3-Embedding-8B. `runtime.py` adapts the
-Weave loader for local BF16 storage, the checkpoint's RoPE configuration
-and streamed projections. Keep use noncommercial unless separately licensed.
+The checkpoint builds on Qwen/Qwen3-Embedding-8B. Bloodweave ports the
+model and adapts its execution for local BF16 storage and streamed
+projections. Keep use noncommercial unless separately licensed.
 Model files and hardware traces stay out of Git.
