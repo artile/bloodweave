@@ -1,0 +1,111 @@
+// Original 120 BPM score. Bars are two seconds; the first two leave room
+// for the visual joke before the groove enters at 4 seconds.
+priv fn soundtrack() -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let duration = bloodshot.ms(32000)
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), duration)
+    let kit = audio.Rack.braun_kit()
+    let pluck = audio.Rack.glass_fm_pluck()
+
+    // Bass and offbeat plucks: Dm, Bb, F, C implied by the changing roots
+    // and chord tones. The gaps are intentional, especially under the copy.
+    score.pluck(pluck, 3u32, 3u32, "1.....1...5.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 4u32, 4u32, "6.....6...3.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 5u32, 5u32, "3.....3...7.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 6u32, 6u32, "7.....7...5.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 7u32, 7u32, "1.....1...5.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 8u32, 8u32, "6.....6...3.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 9u32, 9u32, "3.....3...7.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 10u32, 10u32, "7.....7...5.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 11u32, 11u32, "1.....1...5.....", "6.....5...6.....", 2)
+    score.pluck(pluck, 12u32, 12u32, "6.....6...3.....", "6.....5...6.....", 2)
+    score.pluck(pluck, 13u32, 13u32, "3.....3...7.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 14u32, 14u32, "7.....7...5.....", "7.....5...6.....", 2)
+    score.pluck(pluck, 15u32, 15u32, "1.....1...5.....", "8.....6...7.....", 2)
+    score.pluck(pluck, 16u32, 16u32, "1.......5.......", "8.......5.......", 2)
+
+    score.pluck(pluck, 3u32, 3u32, "..3...5...1.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 4u32, 4u32, "..1...3...6.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 5u32, 5u32, "..5...1...3.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 6u32, 6u32, "..2...5...7.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 7u32, 7u32, "..3...5...1.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 8u32, 8u32, "..1...3...6.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 9u32, 9u32, "..5...1...3.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 10u32, 10u32, "..2...5...7.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 11u32, 11u32, "..3.......5.....", "..4.......5.....", 4)
+    score.pluck(pluck, 12u32, 12u32, "..1.......3.....", "..4.......5.....", 4)
+    score.pluck(pluck, 13u32, 13u32, "..5...1...3.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 14u32, 14u32, "..2...5...7.....", "..5...6...5.....", 4)
+    score.pluck(pluck, 15u32, 15u32, "..3...5...1...3.", "..5...6...7...6.", 4)
+    score.pluck(pluck, 16u32, 16u32, "5...3...1.......", "7...6...8.......", 4)
+    score.drums(kit, .Kick, 3u32, 15u32, "x.......x.......", "7.......6.......")
+    score.drums(kit, .Kick, 16u32, 16u32, "x...............", "7...............")
+
+    let mix = bloodshot.MixGraph.new(duration, 48000u32)
+    mix.early_reflections_mix = 0.0
+    mix.add_music(score.bounce_raw(audio.KitBank.empty()), 0, 0, duration, -9.0)
+
+    // EMERGENCY!!! arrives in urgent, deliberately uneven bursts.
+    mix.foley.key_tick(bloodshot.ms(35), -0.3, 0.8)
+    mix.foley.key_tick(bloodshot.ms(105), 0.1, 0.65)
+    mix.foley.key_tick(bloodshot.ms(180), -0.1, 0.75)
+    mix.foley.key_tick(bloodshot.ms(305), 0.25, 0.65)
+    mix.foley.key_tick(bloodshot.ms(390), -0.15, 0.8)
+    // Two displaced pixels, then a small quiet answer.
+    mix.foley.add_harmonic_tick(1.0, 740.0, -0.25, -20.0)
+    mix.foley.add_harmonic_tick(1.09, 830.0, 0.25, -23.0)
+    mix.foley.add_harmonic_tick(3.0, 440.0, 0.0, -29.0)
+    mix.foley.stamp_thunk(bloodshot.ms(4000), -0.25, 0.55)
+    mix.foley.stamp_thunk(bloodshot.ms(4250), 0.25, 0.55)
+    // Five distinct ticket arrivals, 1/16 note apart.
+    mix.foley.add_harmonic_tick(6.0, 440.0, -0.6, -22.0)
+    mix.foley.add_harmonic_tick(6.125, 494.0, -0.3, -22.0)
+    mix.foley.add_harmonic_tick(6.25, 523.0, 0.0, -22.0)
+    mix.foley.add_harmonic_tick(6.375, 587.0, 0.3, -22.0)
+    mix.foley.add_harmonic_tick(6.5, 659.0, 0.6, -22.0)
+    mix.foley.wipe_zip(bloodshot.ms(8000), 140.0, -0.25, 0.35)
+    mix.foley.add_harmonic_tick(10.0, 587.0, 0.0, -20.0)
+    mix.foley.add_anticipation_riser(11.5, 0.45, -29.0)
+    mix.foley.add_harmonic_tick(11.0, 392.0, -0.6, -23.0)
+    mix.foley.add_harmonic_tick(11.25, 494.0, -0.3, -23.0)
+    mix.foley.add_harmonic_tick(11.5, 659.0, 0.0, -23.0)
+    mix.foley.add_harmonic_tick(11.75, 523.0, 0.3, -23.0)
+    mix.foley.add_harmonic_tick(12.0, 440.0, 0.6, -23.0)
+    mix.foley.stamp_thunk(bloodshot.ms(13000), 0.0, 0.5)
+    mix.foley.add_harmonic_tick(15.0, 587.0, 0.0, -18.0)
+
+    // Graph edges answer one another, not a metronome.
+    mix.foley.add_harmonic_tick(17.125, 440.0, -0.55, -25.0)
+    mix.foley.add_harmonic_tick(17.375, 659.0, 0.45, -25.0)
+    mix.foley.add_harmonic_tick(18.25, 523.0, 0.5, -25.0)
+    mix.foley.add_harmonic_tick(18.5, 392.0, -0.45, -25.0)
+    mix.foley.add_harmonic_tick(19.375, 587.0, -0.35, -25.0)
+    mix.foley.add_harmonic_tick(19.625, 698.0, 0.35, -25.0)
+    mix.foley.add_harmonic_tick(20.25, 494.0, 0.5, -25.0)
+    mix.foley.add_harmonic_tick(20.5, 659.0, -0.5, -25.0)
+    // Human-paced CLI bursts, with pauses for reading.
+    mix.foley.key_tick(bloodshot.ms(21100), -0.2, 0.26)
+    mix.foley.key_tick(bloodshot.ms(21235), 0.1, 0.22)
+    mix.foley.key_tick(bloodshot.ms(21310), -0.1, 0.25)
+    mix.foley.key_tick(bloodshot.ms(21610), 0.15, 0.25)
+    mix.foley.key_tick(bloodshot.ms(21730), -0.1, 0.22)
+    mix.foley.key_tick(bloodshot.ms(22120), 0.2, 0.26)
+    mix.foley.key_tick(bloodshot.ms(22200), -0.2, 0.23)
+    mix.foley.key_tick(bloodshot.ms(22365), 0.1, 0.25)
+    mix.foley.key_tick(bloodshot.ms(23050), -0.1, 0.24)
+    mix.foley.key_tick(bloodshot.ms(23180), 0.15, 0.22)
+    mix.foley.key_tick(bloodshot.ms(23410), -0.2, 0.25)
+    mix.foley.key_tick(bloodshot.ms(24250), 0.0, 0.32)
+    mix.foley.add_harmonic_tick(25.0, 440.0, -0.45, -23.0)
+    mix.foley.add_harmonic_tick(25.5, 523.0, 0.0, -22.0)
+    mix.foley.add_harmonic_tick(26.0, 659.0, 0.45, -21.0)
+    mix.foley.add_anticipation_riser(28.0, 0.75, -26.0)
+    mix.foley.stamp_thunk(bloodshot.ms(28000), 0.0, 0.65)
+    mix.foley.add_harmonic_tick(31.25, 880.0, 0.3, -30.0)
+
+    let path = "target/weave.wav"
+    let bounce = mix.bounce_report()
+    let master = audio.Buffer.silent(48000u32, 32 * 48000)
+    bloodshot.mix_region(mut master, bounce.buffer, 0, 0, duration, 0.0, 15.0, 420.0)
+    bloodshot.write_wav_i16(path, master)?
+    path
+}
