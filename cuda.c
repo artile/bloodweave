@@ -26,21 +26,28 @@ static const char expand_ptx[] =
     " shl.b32 v,v,16; shl.b64 a,i,2; add.u64 a,o,a; st.global.u32 [a],v;\n"
     "DONE: ret; }\n";
 
-/* Return 0 on success. All pointers refer to host memory. */
+/*
+ * Return 0 on success. All pointers refer to host memory.
+ * Single-threaded API: calls must not overlap, including initialization.
+ * CUDA libraries, the primary context, module and cuBLAS handle remain alive
+ * for the process lifetime. Do not unload this library before process exit.
+ */
 int bw_cuda(const unsigned char *bf16, const float *x, float *y,
             unsigned long rows, unsigned long in_dim, unsigned long out_dim)
 {
-    void *cuda = NULL, *blas = NULL;
-    CUdevice dev = 0;
-    CUcontext ctx = NULL, popped = NULL;
-    CUmodule module = NULL;
-    CUfunction kernel = NULL;
+    static void *cuda = NULL, *blas = NULL;
+    static CUdevice dev = 0;
+    static CUcontext ctx = NULL;
+    CUcontext popped = NULL;
+    static CUmodule module = NULL;
+    static CUfunction kernel = NULL;
     CUdeviceptr dx = 0, dy = 0, db = 0, dw = 0;
-    cublasHandle_t handle = NULL;
+    static cublasHandle_t handle = NULL;
+    static int initialized = 0;
     int retained = 0, pushed = 0, result = 1;
     size_t nx, ny, max_weights, tile, nweight;
     const float alpha = 1.0f, beta = 0.0f;
-#define FN(name, ret, args) ret (*name) args = NULL
+#define FN(name, ret, args) static ret (*name) args = NULL
     FN(cuInit, CUresult, (unsigned));
     FN(cuDeviceGet, CUresult, (CUdevice *, int));
     FN(cuDevicePrimaryCtxRetain, CUresult, (CUcontext *, CUdevice));
@@ -82,39 +89,46 @@ int bw_cuda(const unsigned char *bf16, const float *x, float *y,
     max_weights = tile * in_dim;
     /* Grid dimension is bounded even for an exceptionally wide single row. */
     if ((max_weights + 255) / 256 > INT_MAX) return 1;
-    cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!cuda) goto cleanup;
-    blas = dlopen("libcublas.so.13", RTLD_NOW | RTLD_LOCAL);
-    if (!blas) blas = dlopen("libcublas.so.12", RTLD_NOW | RTLD_LOCAL);
-    if (!blas) blas = dlopen("libcublas.so.11", RTLD_NOW | RTLD_LOCAL);
-    if (!blas) blas = dlopen("libcublas.so", RTLD_NOW | RTLD_LOCAL);
-    if (!blas) goto cleanup;
-    LOAD(cuda, cuInit, "cuInit");
-    LOAD(cuda, cuDeviceGet, "cuDeviceGet");
-    LOAD(cuda, cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
-    LOAD(cuda, cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2");
-    LOAD(cuda, cuCtxPushCurrent, "cuCtxPushCurrent_v2");
-    LOAD(cuda, cuCtxPopCurrent, "cuCtxPopCurrent_v2");
-    LOAD(cuda, cuMemAlloc, "cuMemAlloc_v2");
-    LOAD(cuda, cuMemFree, "cuMemFree_v2");
-    LOAD(cuda, cuMemcpyHtoD, "cuMemcpyHtoD_v2");
-    LOAD(cuda, cuMemcpyDtoH, "cuMemcpyDtoH_v2");
-    LOAD(cuda, cuModuleLoadData, "cuModuleLoadData");
-    LOAD(cuda, cuModuleGetFunction, "cuModuleGetFunction");
-    LOAD(cuda, cuModuleUnload, "cuModuleUnload");
-    LOAD(cuda, cuLaunchKernel, "cuLaunchKernel");
-    LOAD(blas, cublasCreate, "cublasCreate_v2");
-    LOAD(blas, cublasDestroy, "cublasDestroy_v2");
-    LOAD(blas, cublasSgemm, "cublasSgemm_v2");
-    if (cuInit(0) || cuDeviceGet(&dev, 0) || cuDevicePrimaryCtxRetain(&ctx, dev)) goto cleanup;
-    retained = 1;
-    if (cuCtxPushCurrent(ctx)) goto cleanup;
-    pushed = 1;
-    if (cuModuleLoadData(&module, expand_ptx) ||
-        cuModuleGetFunction(&kernel, module, "expand") ||
-        cuMemAlloc(&dx, nx) || cuMemAlloc(&dy, ny) ||
+    if (!initialized) {
+        cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!cuda) goto cleanup;
+        blas = dlopen("libcublas.so.11", RTLD_NOW | RTLD_LOCAL);
+        if (!blas) blas = dlopen("libcublas.so.12", RTLD_NOW | RTLD_LOCAL);
+        if (!blas) blas = dlopen("libcublas.so.13", RTLD_NOW | RTLD_LOCAL);
+        if (!blas) blas = dlopen("libcublas.so", RTLD_NOW | RTLD_LOCAL);
+        if (!blas) goto cleanup;
+        LOAD(cuda, cuInit, "cuInit");
+        LOAD(cuda, cuDeviceGet, "cuDeviceGet");
+        LOAD(cuda, cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
+        LOAD(cuda, cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2");
+        LOAD(cuda, cuCtxPushCurrent, "cuCtxPushCurrent_v2");
+        LOAD(cuda, cuCtxPopCurrent, "cuCtxPopCurrent_v2");
+        LOAD(cuda, cuMemAlloc, "cuMemAlloc_v2");
+        LOAD(cuda, cuMemFree, "cuMemFree_v2");
+        LOAD(cuda, cuMemcpyHtoD, "cuMemcpyHtoD_v2");
+        LOAD(cuda, cuMemcpyDtoH, "cuMemcpyDtoH_v2");
+        LOAD(cuda, cuModuleLoadData, "cuModuleLoadData");
+        LOAD(cuda, cuModuleGetFunction, "cuModuleGetFunction");
+        LOAD(cuda, cuModuleUnload, "cuModuleUnload");
+        LOAD(cuda, cuLaunchKernel, "cuLaunchKernel");
+        LOAD(blas, cublasCreate, "cublasCreate_v2");
+        LOAD(blas, cublasDestroy, "cublasDestroy_v2");
+        LOAD(blas, cublasSgemm, "cublasSgemm_v2");
+        if (cuInit(0) || cuDeviceGet(&dev, 0) || cuDevicePrimaryCtxRetain(&ctx, dev)) goto cleanup;
+        retained = 1;
+        if (cuCtxPushCurrent(ctx)) goto cleanup;
+        pushed = 1;
+        if (cuModuleLoadData(&module, expand_ptx) ||
+            cuModuleGetFunction(&kernel, module, "expand") ||
+            cublasCreate(&handle)) goto cleanup;
+        initialized = 1;
+    } else {
+        if (cuCtxPushCurrent(ctx)) goto cleanup;
+        pushed = 1;
+    }
+    if (cuMemAlloc(&dx, nx) || cuMemAlloc(&dy, ny) ||
         cuMemAlloc(&db, max_weights * 2) || cuMemAlloc(&dw, max_weights * 4) ||
-        cublasCreate(&handle) || cuMemcpyHtoD(dx, x, nx)) goto cleanup;
+        cuMemcpyHtoD(dx, x, nx)) goto cleanup;
     for (size_t start = 0; start < out_dim; start += tile) {
         size_t count = out_dim - start < tile ? out_dim - start : tile;
         nweight = count * in_dim;
@@ -132,16 +146,16 @@ int bw_cuda(const unsigned char *bf16, const float *x, float *y,
     if (cuMemcpyDtoH(y, dy, ny)) goto cleanup;
     result = 0;
 cleanup:
-    if (handle) cublasDestroy(handle);
     if (dw) cuMemFree(dw);
     if (db) cuMemFree(db);
     if (dy) cuMemFree(dy);
     if (dx) cuMemFree(dx);
-    if (module) cuModuleUnload(module);
+    if (!initialized && handle) { cublasDestroy(handle); handle = NULL; }
+    if (!initialized && module) { cuModuleUnload(module); module = NULL; }
     if (pushed) cuCtxPopCurrent(&popped);
-    if (retained) cuDevicePrimaryCtxRelease(dev);
-    if (blas) dlclose(blas);
-    if (cuda) dlclose(cuda);
+    if (!initialized && retained) cuDevicePrimaryCtxRelease(dev);
+    if (!initialized && blas) { dlclose(blas); blas = NULL; }
+    if (!initialized && cuda) { dlclose(cuda); cuda = NULL; }
     return result;
 #undef LOAD
 }
