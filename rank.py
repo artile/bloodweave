@@ -1,6 +1,7 @@
 """Rank one room with Weave logits and a native Blood weighted graph solve."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import subprocess
@@ -32,7 +33,23 @@ def solve(logits, comparability):
     return scores
 
 
-def rank(engine, items, criterion, mode):
+@contextmanager
+def substitute_query(attn, project):
+    import torch
+
+    class Query(torch.nn.Module):
+        def forward(self, hidden):
+            return project(hidden)
+
+    original = attn.q_proj
+    attn.q_proj = Query()
+    try:
+        yield
+    finally:
+        attn.q_proj = original
+
+
+def rank(engine, items, criterion, mode, *, hybrid=False):
     import torch
     from weave.packing import pack_relational_blocks
 
@@ -49,8 +66,21 @@ def rank(engine, items, criterion, mode):
     tokens = room.input_ids.shape[1]
     if tokens > 2048:
         raise ValueError(f"{tokens} tokens exceeds the 2048-token experiment limit")
+    adapter = nullcontext()
+    details = {}
+    if hybrid:
+        import coremltools as ct
+        from cake_ane import build_projection, compute_plan_summary
+
+        attn = engine.model._unwrap_qwen3_core().layers[0].self_attn
+        start = perf_counter()
+        project = build_projection(attn.q_proj.weight, batch=1, tokens=tokens)
+        details["conversion_seconds"] = perf_counter() - start
+        details["coreml_projection"] = "layers.0.self_attn.q_proj"
+        details["preferred_device"] = compute_plan_summary(ct, project.model)
+        adapter = substitute_query(attn, project)
     start = perf_counter()
-    with torch.inference_mode():
+    with torch.inference_mode(), adapter:
         output = engine.model(
             room.to(engine.device),
             loop_steps=2 if mode == "deep" else 1,
@@ -62,6 +92,7 @@ def rank(engine, items, criterion, mode):
     forward = perf_counter() - start
     scores = solve(logits, comp)
     return {
+        **details,
         "device": str(engine.device),
         "mode": mode,
         "tokens": tokens,
@@ -77,7 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("items", type=Path, help="JSON array of short texts")
     parser.add_argument("--criterion", required=True)
-    parser.add_argument("--device", required=True, choices=["cpu", "cuda", "mps"])
+    parser.add_argument("--device", required=True, choices=["cpu", "cuda", "mps", "cpu+ane"])
     parser.add_argument("--mode", default="fast", choices=["fast", "deep"])
     parser.add_argument("--weights", default=".weights")
     args = parser.parse_args()
@@ -90,9 +121,10 @@ def main():
     from runtime import load_model
 
     start = perf_counter()
-    engine = load_model(args.weights, args.device)
+    hybrid = args.device == "cpu+ane"
+    engine = load_model(args.weights, "cpu" if hybrid else args.device)
     load = perf_counter() - start
-    result = rank(engine, items, args.criterion, args.mode)
+    result = rank(engine, items, args.criterion, args.mode, hybrid=hybrid)
     result["load_seconds"] = load
     if args.device == "cuda":
         result["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated()

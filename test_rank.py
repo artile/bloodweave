@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -8,6 +9,22 @@ import rank
 
 
 class RankTests(unittest.TestCase):
+    def test_hybrid_substitutes_projection_and_restores_even_on_failure(self):
+        import torch
+        from torch import nn
+
+        attn = nn.Module()
+        attn.q_proj = nn.Linear(2, 2, bias=False)
+        original = attn.q_proj
+        x = torch.eye(2)
+        project = Mock(return_value=x * 3)
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with rank.substitute_query(attn, project):
+                torch.testing.assert_close(attn.q_proj(x), x * 3)
+                raise RuntimeError("abort")
+        self.assertIs(attn.q_proj, original)
+        project.assert_called_once_with(x)
+
     def test_valid_room(self):
         texts = json.loads(Path("policy.json").read_text())
         rank.validate(texts, "More hawkish")
