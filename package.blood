@@ -1,5 +1,6 @@
 Package {
     name: "bloodweave"
+    toolchain: "0.0.26"
     src: "."
     entry: "bloodweave.main"
 }

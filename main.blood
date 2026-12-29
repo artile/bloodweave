@@ -9,7 +9,7 @@ pub struct Input {
 /// Weighted least squares on the complete graph, anchoring the last node before centering.
 pub fn reduce(input: Input) -> Option<Vec<f64>> {
     let n = input.logits.len()
-    if input.comparability.len() != n { return .None }
+    if n > 200 || input.comparability.len() != n { return .None }
     for i in 0..n {
         if input.logits[i].len() != n || input.comparability[i].len() != n { return .None }
     }
@@ -60,9 +60,10 @@ pub fn reduce(input: Input) -> Option<Vec<f64>> {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+        // Two dense 200 x 200 matrices of decimal floats fit well under 4 MiB.
+        let bytes = try { std.sys.Stdio.read_all_bytes(4194304)? } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("failed to read stdin")
+                std.sys.Stdio.eprintln("failed to read stdin (4 MiB limit)")
                 return 1
             }
         }

@@ -1,5 +1,13 @@
 namespace bloodweave
 
+test "reject rooms larger than 200 items" {
+    let x = Input {
+        logits: Vec.filled(201, Vec.filled(201, 0.0))
+        comparability: Vec.filled(201, Vec.filled(201, 0.0))
+    }
+    assert reduce(x).is_none()
+}
+
 test "two items preserve direction and mean zero" {
     let x = Input { logits: [[0.0, 2.0], [-2.0, 0.0]], comparability: [[1.0, 1.0], [1.0, 1.0]] }
     let .Some(s) = reduce(x) else { assert false; return }
