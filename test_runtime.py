@@ -95,6 +95,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertIs(layer.weight, original)
         self.assertEqual(layer.weight.dtype, torch.bfloat16)
 
+    def test_cuda_stages_bf16_before_expansion(self):
+        layer = nn.Linear(4, 2, bias=False).bfloat16()
+        expected = layer.weight.float()
+        device = torch.device("cuda")
+        runtime._stream_module(layer, device)
+        with mock.patch.object(nn.Parameter, "to", return_value=expected) as transfer:
+            layer(torch.ones(1, 4))
+        transfer.assert_called_once_with(device=device, dtype=torch.float32, non_blocking=True)
+
     def test_stream_matches_float_linear_and_restores(self):
         layer = nn.Linear(3, 2).to(dtype=torch.bfloat16)
         original = layer.weight

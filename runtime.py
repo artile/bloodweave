@@ -14,12 +14,14 @@ from torch import nn
 
 def _stream_module(module: nn.Linear, device: torch.device) -> None:
     """Keep mapped parameters intact; stage only this linear operation."""
+    # In PyTorch 2.7 the nonblocking CUDA copy converts BF16 to FP32 on
+    # the GPU. The mapped source stays alive and immutable during inference.
+    def stage(tensor):
+        return tensor.to(device=device, dtype=torch.float32, non_blocking=device.type == "cuda")
+
     def project(input):
-        weight = module.weight.to(device=device, dtype=torch.float32)
-        bias = module.bias
-        if bias is not None:
-            bias = bias.to(device=device, dtype=torch.float32)
-        return nn.functional.linear(input, weight, bias)
+        bias = stage(module.bias) if module.bias is not None else None
+        return nn.functional.linear(input, stage(module.weight), bias)
 
     module.forward = project
 
