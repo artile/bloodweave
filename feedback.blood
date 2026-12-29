@@ -1,0 +1,130 @@
+namespace bloodweave
+
+// Cosine of rows, matching F.normalize's epsilon of 1e-12.
+priv fn fb_cosines(x: Vec<f32>, n: u64) -> Vec<f32> {
+    let lengths: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        for k in 0..4096 { lengths[i] += x[i * 4096 + k] * x[i * 4096 + k] }
+        lengths[i] = std.num.max(std.f32.sqrt(lengths[i]), 0.000000000001)
+    }
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..4096 {
+                out[i * n + j] += (x[i * 4096 + k] / lengths[i]) * (x[j * 4096 + k] / lengths[j])
+            }
+        }
+    }
+    out
+}
+
+pub fn evo_bias(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>, mode: u64) -> Vec<f32> {
+    let n = items.len() / 4096
+    if n == 0 { return [] }
+    let cos = fb_cosines(items, n)
+    let hi = norm(w, "evo_feedback.norm_item", items, 4096)
+    let hh = norm(w, "evo_feedback.norm_hdr", header, 4096)
+    let pi = linear(w, "evo_feedback.proj_i", hi, 4096)
+    let pj = linear(w, "evo_feedback.proj_j", hi, 4096)
+    let a = linear(w, "evo_feedback.bilin_a", hi, 4096)
+    let b = linear(w, "evo_feedback.bilin_b", hi, 4096)
+    let scale = linear(w, "evo_feedback.film_scale", hh, 4096)
+    let shift = linear(w, "evo_feedback.film_shift", hh, 4096)
+    let cp = linear(w, "evo_feedback.cos_proj", cos, 1)
+    let embed = weight(w, "evo_feedback.mode_embed.weight")
+    let z: Vec<f32> = Vec.filled(n * n * 64, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..64 {
+                let p = (i * n + j) * 64 + k
+                z[p] = pi[i * 64 + k] + pj[j * 64 + k] + a[i * 64 + k] * b[j * 64 + k] * (1.0 + scale[k]) + shift[k] + cp[p] + embed[mode * 64 + k]
+            }
+        }
+    }
+    // triangle already includes the residual.
+    let updated = triangle(w, "evo_feedback.tri", z, n, 64, "path", false)
+    let zn = norm(w, "evo_feedback.norm_out", updated, 64)
+    let bias = linear(w, "evo_feedback.bias_head", zn, 64)
+    for i in 0..bias.len() { bias[i] = 6.0 * std.f32.tanh(bias[i] / 6.0) }
+    bias
+}
+
+pub fn intrinsic(w: Map<str, Vec<f32>>, items: Vec<f32>, header: Vec<f32>) -> Vec<f32> {
+    let n = items.len() / 4096
+    if n == 0 { return [] }
+    let hi = norm(w, "intrinsic_branch.norm_item", items, 4096)
+    let hh = norm(w, "intrinsic_branch.norm_hdr", header, 4096)
+    let cos = fb_cosines(hi, n)
+    let a = linear(w, "intrinsic_branch.proj_a", hi, 4096)
+    let b = linear(w, "intrinsic_branch.proj_b", hi, 4096)
+    let scale = linear(w, "intrinsic_branch.film_scale", hh, 4096)
+    let shift = linear(w, "intrinsic_branch.film_shift", hh, 4096)
+    let feat: Vec<f32> = Vec.filled(n * n * 769, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let p = (i * n + j) * 769
+            for k in 0..256 {
+                let ua = a[i * 256 + k] * (1.0 + scale[k]) + shift[k]
+                let ub = b[j * 256 + k] * (1.0 + scale[k]) + shift[k]
+                feat[p + k] = ua
+                feat[p + 256 + k] = ub
+                feat[p + 512 + k] = ua * ub
+            }
+            feat[p + 768] = cos[i * n + j]
+        }
+    }
+    let x = norm(w, "intrinsic_branch.local_mlp.0", feat, 769)
+    let y = linear(w, "intrinsic_branch.local_mlp.1", x, 769)
+    for i in 0..y.len() { y[i] = gelu(y[i]) }
+    let local = linear(w, "intrinsic_branch.local_mlp.4", y, 256)
+    norm(w, "intrinsic_branch.norm_local", local, 128)
+}
+
+pub fn fuse(w: Map<str, Vec<f32>>, z: Vec<f32>, local: Vec<f32>) -> Vec<f32> {
+    let pairs = z.len() / 128
+    if pairs == 0 { return [] }
+    let feat: Vec<f32> = Vec.filled(pairs * 384, 0.0)
+    for p in 0..pairs {
+        for k in 0..128 {
+            let i = p * 128 + k
+            feat[p * 384 + k] = local[i]
+            feat[p * 384 + 128 + k] = z[i]
+            feat[p * 384 + 256 + k] = local[i] * z[i]
+        }
+    }
+    let x = norm(w, "intrinsic_branch.fuse_out.0", feat, 384)
+    let y = linear(w, "intrinsic_branch.fuse_out.1", x, 384)
+    for i in 0..y.len() { y[i] = gelu(y[i]) }
+    let delta = linear(w, "intrinsic_branch.fuse_out.3", y, 128)
+    let out: Vec<f32> = Vec.filled(z.len(), 0.0)
+    for i in 0..z.len() { out[i] = z[i] + delta[i] }
+    out
+}
+
+pub struct Recycle {
+    pub bias: Vec<f32>
+    pub extra: Vec<f32>
+}
+
+pub fn recycle_pairs(w: Map<str, Vec<f32>>, z: Vec<f32>, n: u64) -> Recycle {
+    if n == 0 { return Recycle { bias: [], extra: [] } }
+    let zn = norm(w, "loop_bridge.pair_norm", z, 128)
+    let extra = linear(w, "loop_bridge.pair_z_proj", zn, 128)
+    let bias = linear(w, "loop_bridge.pair_bias_head", zn, 128)
+    for i in 0..bias.len() { bias[i] = 6.0 * std.f32.tanh(bias[i] / 6.0) }
+    Recycle { bias: bias, extra: extra }
+}
+
+test "recycle empty" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    let result = recycle_pairs(w, [], 0)
+    assert result.bias.len() == 0
+    assert result.extra.len() == 0
+}
+
+test "empty inputs" {
+    let w: Map<str, Vec<f32>> = Map.new()
+    assert fuse(w, [], []).len() == 0
+    assert evo_bias(w, [], Vec.filled(4096, 0.0), 0).len() == 0
+    assert intrinsic(w, [], Vec.filled(4096, 0.0)).len() == 0
+}
