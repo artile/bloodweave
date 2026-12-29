@@ -12,7 +12,19 @@ import runtime
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_phrase_positions_preserve_missing_segments_and_int64_output(self):
+        index = torch.tensor([[0, 0, 1, 1]])
+        positions = torch.tensor([[0, 1, 2046, 2047]])
+        for op, sentinel in (("amin", 2048), ("amax", -1)):
+            initial = torch.full((1, 3), sentinel)
+            expected = initial.scatter_reduce(1, index, positions, reduce=op)
+            with runtime._PhrasePositions():
+                actual = initial.scatter_reduce(1, index, positions, reduce=op)
+            torch.testing.assert_close(actual, expected)
+
     def test_tiny_merged_checkpoint_order(self):
+        import numpy as np
+        import rank
         from transformers import Qwen3Config, Qwen3Model
         from safetensors.torch import save_file
         from weave.model import WeaveConfig, WeaveModel
@@ -31,7 +43,7 @@ class RuntimeTests(unittest.TestCase):
                            num_key_value_heads=2, head_dim=8)
         config = {"hidden_size": 32, "pair_dim": 16, "num_pairformer_layers": 1,
                   "pairformer_heads": 4, "dropout": 0.0, "cross_start_layer": 0,
-                  "merged_lora": True, "lora_r": 0}
+                  "merged_lora": True, "lora_r": 0, "use_phrase_cross_scorer": True}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             backbone = Qwen3Model(qcfg).to(torch.bfloat16)
@@ -56,6 +68,10 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsInstance(engine.model._unwrap_qwen3_core().layers[0].self_attn.q_proj, nn.Linear)
             result = engine.order(["red", "blue"], "sort colors")
             self.assertEqual(len(result.ranking), 2)
+            native = rank.rank(engine, ["red", "blue"], "sort colors", "fast")
+            np.testing.assert_allclose(native["comparability"], result.comparable_matrix, atol=1e-6)
+            probabilities = 1 / (1 + np.exp(-np.array(native["logits"])))
+            np.testing.assert_allclose(probabilities, result.matrix, atol=1e-6)
             for device, available in (("cuda", torch.cuda.is_available()),
                                       ("mps", torch.backends.mps.is_available())):
                 if not available:

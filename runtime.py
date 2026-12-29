@@ -12,6 +12,29 @@ import torch
 from torch import nn
 
 
+class _PhrasePositions(torch.overrides.TorchFunctionMode):
+    """MPS supports int32 min/max reductions. Weave reduces token offsets
+    (-1 through sequence length) here, so the narrower type is exact.
+    """
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if (func is torch.Tensor.scatter_reduce and args[0].dtype == torch.long
+                and kwargs.get("reduce") in ("amin", "amax")):
+            base, dim, index, source = args
+            return func(base.int(), dim, index, source.int(), **kwargs).long()
+        return func(*args, **kwargs)
+
+
+def _mps_phrase_pooling(scorer):
+    forward = scorer.forward
+
+    def pool(*args, **kwargs):
+        with _PhrasePositions():
+            return forward(*args, **kwargs)
+
+    scorer.forward = pool
+
+
 def _stream_module(module: nn.Linear, device: torch.device) -> None:
     """Keep mapped parameters intact; stage only this linear operation."""
     # In PyTorch 2.7 the nonblocking CUDA copy converts BF16 to FP32 on
@@ -146,5 +169,7 @@ def load_model(path: str, device: str):
                     if buffer is not None:
                         module._buffers[name] = buffer.to(dev)
         model.set_attention_backend("reference")
+        if dev.type == "mps" and getattr(model, "phrase_scorer", None) is not None:
+            _mps_phrase_pooling(model.phrase_scorer)
         engine.device = dev
     return engine

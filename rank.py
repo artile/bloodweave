@@ -89,6 +89,7 @@ def rank(engine, items, criterion, mode, *, hybrid=False):
         )
     logits = output["order_logits"][0].float().cpu().numpy()
     comp = output["order_comparable_probs"][0].float().cpu().numpy()
+    np.fill_diagonal(comp, 0.0)  # Weave excludes self-comparisons.
     forward = perf_counter() - start
     scores = solve(logits, comp)
     return {

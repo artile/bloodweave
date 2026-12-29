@@ -32,6 +32,24 @@ exactly. The fast CPU and GPU scores differed by at most 0.0054. Allocation
 figures exclude the CUDA context, driver and other processes.
 
 `smoke.py` passed all five verbs on CPU and CUDA, including deep `edge`.
+For fast and deep CUDA runs, sigmoid of the CLI's raw logits agreed with the
+public Weave `order()` probability matrix within 3×10⁻⁸. The CLI uses the
+same zero comparability diagonal as `order()`; the solve ignores self-pairs.
+
+## Cake · M4, 24 GiB unified memory
+
+macOS 27.0.1, PyTorch 2.7.1. The checkpoint lives on an external USB drive.
+The first CPU pass took 246 s while paging in the weights. Later passes
+benefit from cached pages. A cold-vs-warm comparison would mostly measure
+storage effects.
+
+During a full 42-token `cpu+ane` run, Instruments captured a **1.016 ms**
+`AneInference Prediction` for the same model identifier as the preceding
+load event. Its timestamp was 1.975467 s into the trace. The profiled
+forward took 4.73 s, plus 0.68 s of Core ML conversion. This measures
+the first query projection on the Neural Engine. The CPU handled the
+remaining model and Blood solve. The ranking matched CPU and the maximum
+absolute score difference was 0.0035.
 
 ## Correctness checks
 
@@ -54,15 +72,25 @@ figures exclude the CUDA context, driver and other processes.
 ## Hardware trace recipe
 
 On Apple Silicon with Xcode, use a fresh trace path. The trace can contain
-machine metadata; keep it in the ignored `build` directory.
+machine metadata; keep it in the ignored `build` directory. On Cake an
+Instruments-launched process could not read the external volume. Attach to
+the running Python process from the same shell instead:
 
 ```sh
-xcrun xctrace record --template "Core AI" --instrument "Neural Engine" \
-  --output build/hybrid.trace --target-stdout - \
-  --launch -- "$PWD/.venv/bin/python" "$PWD/rank.py" "$PWD/policy.json" \
-  --weights "$PWD/.weights" --device cpu+ane \
-  --criterion "A favors tighter monetary policy than B"
-xcrun xctrace export --input build/hybrid.trace \
+.venv/bin/python - <<'PY'
+import json, os, subprocess
+with subprocess.Popen([
+    "xcrun", "xctrace", "record", "--template", "Core AI",
+    "--instrument", "Neural Engine", "--output", "build/forward.trace",
+    "--time-limit", "30s", "--attach", str(os.getpid())
+]) as trace:
+    from runtime import load_model
+    from rank import rank
+    model = load_model(".weights", "cpu")
+    print(rank(model, json.load(open("policy.json")),
+               "A favors tighter monetary policy than B", "fast", hybrid=True))
+PY
+xcrun xctrace export --input build/forward.trace \
   --xpath '/trace-toc/run/data/table[@schema="ane-hw-intervals"]'
 ```
 
